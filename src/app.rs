@@ -400,7 +400,7 @@ pub fn run(
                 let completed = terminal.draw(|frame| render(frame, app))?;
 
                 let overlay_area = viewport_area(completed.area, app.mode() == Mode::Presentation);
-                if !app.kitty_supported() {
+                if control.is_some() && !app.kitty_supported() {
                     let window = match cached_window.as_ref() {
                         Some(window) => clone_window_size(window),
                         None => {
