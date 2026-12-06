@@ -18,6 +18,9 @@ use crossterm::terminal;
 use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
 
+use serde_json::{Value, json};
+
+use crate::control::ControlServer;
 use crate::document::{Document, LinkTarget, PageLink, PdfRect};
 use crate::kitty::{
     KittyPageCrop, KittyTransport, LayeredRendererState, RendererState, wrap_command_for_transport,
@@ -44,17 +47,24 @@ const DEFAULT_CELL: CellPixels = CellPixels {
     height: 20,
 };
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const CONTROL_SCHEMA: &str = "termpdf.control.v1";
+const EXTERNAL_ANCHOR_FRACTION: f32 = 0.35;
+const EXTERNAL_DEAD_ZONE_FRACTION: f32 = 0.07;
+const EXTERNAL_HIGHLIGHT_DURATION: Duration = Duration::from_secs(1);
+const EXTERNAL_HIGHLIGHT_MARGIN_PT: f32 = 3.0;
 const MOUSE_SCROLL_ROWS: u32 = 3;
 const MOUSE_SCROLL_COLUMNS: u32 = 6;
 const MOUSE_ZOOM_STEP_PERCENT: i16 = 10;
 const COALESCED_ZOOM_LIMIT_PERCENT: i16 = 50;
 const JUMP_HISTORY_LIMIT: usize = 100;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunOptions {
     pub watch_mode: bool,
     pub kitty_override: Option<bool>,
     pub kitty_probe: Option<bool>,
+    pub control_socket: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -63,7 +73,13 @@ impl RunOptions {
             watch_mode,
             kitty_override: None,
             kitty_probe: None,
+            control_socket: None,
         }
+    }
+
+    pub fn with_control_socket(mut self, control_socket: Option<PathBuf>) -> Self {
+        self.control_socket = control_socket;
+        self
     }
 
     pub const fn with_kitty_override(mut self, kitty_override: Option<bool>) -> Self {
@@ -202,6 +218,32 @@ struct ViewMark {
     zoom_percent: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PagePoint {
+    pub page_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub page_width: f32,
+    pub page_height: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExternalHighlight {
+    page_index: usize,
+    bounds: PdfRect,
+    cursor: TextCursor,
+    until: Instant,
+}
+
+fn expand_highlight(bounds: PdfRect) -> PdfRect {
+    PdfRect::new(
+        bounds.x - EXTERNAL_HIGHLIGHT_MARGIN_PT,
+        bounds.y - EXTERNAL_HIGHLIGHT_MARGIN_PT,
+        bounds.width + EXTERNAL_HIGHLIGHT_MARGIN_PT * 2.0,
+        bounds.height + EXTERNAL_HIGHLIGHT_MARGIN_PT * 2.0,
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FollowHint {
     label: String,
@@ -262,6 +304,10 @@ struct CachedDocumentLayout {
 #[derive(Clone, Debug)]
 pub struct App {
     document: Document,
+    source_sha256: String,
+    pending_external_click: Option<PagePoint>,
+    pending_external_cursor: Option<PagePoint>,
+    external_highlight: Option<ExternalHighlight>,
     doc_generation: u64,
     layout_cache: RefCell<Option<CachedDocumentLayout>>,
     index: DocumentIndex,
@@ -323,6 +369,10 @@ pub fn run(
     } else {
         None
     };
+    let mut control = match options.control_socket.as_deref() {
+        Some(path) => Some(ControlServer::bind(path)?),
+        None => None,
+    };
     let transport = kitty_transport();
 
     execute!(io::stdout(), EnableMouseCapture)?;
@@ -350,6 +400,17 @@ pub fn run(
                 let completed = terminal.draw(|frame| render(frame, app))?;
 
                 let overlay_area = viewport_area(completed.area, app.mode() == Mode::Presentation);
+                if !app.kitty_supported() {
+                    let window = match cached_window.as_ref() {
+                        Some(window) => clone_window_size(window),
+                        None => {
+                            let window = terminal::window_size()?;
+                            cached_window = Some(clone_window_size(&window));
+                            window
+                        }
+                    };
+                    app.update_viewport(viewport_pixels(overlay_area, window));
+                }
                 if app.kitty_supported() {
                     let outline_open = app.outline_visible();
                     let window = match cached_window.as_ref() {
@@ -412,25 +473,45 @@ pub fn run(
                     reloaded.document,
                     Some(reloaded.source_sha256),
                 );
+                if let Some(control) = control.as_mut() {
+                    control.send(&json!({
+                        "event": "reload",
+                        "schema": CONTROL_SCHEMA,
+                        "generation": app.source_sha256(),
+                        "page_count": app.document().page_count(),
+                    }));
+                }
                 needs_tui_redraw = true;
                 continue;
             }
 
-            if options.watch_mode {
-                if event::poll(WATCH_POLL_INTERVAL)? {
-                    let first = event::read()?;
-                    let batch = read_event_batch(first)?;
-                    let (saw_meaningful, saw_resize) = inspect_event_batch(&batch);
-                    if saw_resize {
-                        cached_window = None;
-                    }
-                    app.handle_events(batch);
-                    let copied = fulfill_pending_image_copy(app, session);
-                    if saw_meaningful || saw_resize || copied {
-                        needs_tui_redraw = true;
-                    }
+            if let Some(control_server) = control.as_mut() {
+                let commands = control_server.poll()?;
+                let mut control_redraw = false;
+                for command in commands {
+                    control_redraw |= handle_control_command(app, control_server, &command);
                 }
+                if control_redraw {
+                    needs_tui_redraw = true;
+                    continue;
+                }
+            }
+
+            if app.clear_expired_external_highlight() {
+                needs_tui_redraw = true;
+            }
+
+            let poll_interval = if control.is_some() {
+                CONTROL_POLL_INTERVAL
             } else {
+                WATCH_POLL_INTERVAL
+            };
+            let ready = if control.is_some() || options.watch_mode {
+                event::poll(poll_interval)?
+            } else {
+                true
+            };
+            if ready {
                 let first = event::read()?;
                 let batch = read_event_batch(first)?;
                 let (saw_meaningful, saw_resize) = inspect_event_batch(&batch);
@@ -438,6 +519,34 @@ pub fn run(
                     cached_window = None;
                 }
                 app.handle_events(batch);
+                if let Some(click) = app.take_external_click()
+                    && let Some(control) = control.as_mut()
+                {
+                    control.send(&json!({
+                        "event": "click",
+                        "schema": CONTROL_SCHEMA,
+                        "generation": app.source_sha256(),
+                        "page_index": click.page_index,
+                        "x": click.x,
+                        "y": click.y,
+                        "page_width": click.page_width,
+                        "page_height": click.page_height,
+                    }));
+                }
+                if let Some(cursor) = app.take_external_cursor()
+                    && let Some(control) = control.as_mut()
+                {
+                    control.send(&json!({
+                        "event": "cursor",
+                        "schema": CONTROL_SCHEMA,
+                        "generation": app.source_sha256(),
+                        "page_index": cursor.page_index,
+                        "x": cursor.x,
+                        "y": cursor.y,
+                        "page_width": cursor.page_width,
+                        "page_height": cursor.page_height,
+                    }));
+                }
                 let copied = fulfill_pending_image_copy(app, session);
                 if saw_meaningful || saw_resize || copied {
                     needs_tui_redraw = true;
@@ -515,6 +624,121 @@ fn read_event_batch(first: Event) -> io::Result<Vec<Event>> {
         events.push(event::read()?);
     }
     Ok(events)
+}
+
+fn send_state(app: &App, control: &mut ControlServer) {
+    let pages = app
+        .document()
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(index, page)| {
+            json!({
+                "index": index,
+                "x": page.bbox.x,
+                "y": page.bbox.y,
+                "width": page.bbox.width,
+                "height": page.bbox.height,
+            })
+        })
+        .collect::<Vec<_>>();
+    control.send(&json!({
+        "event": "state",
+        "schema": CONTROL_SCHEMA,
+        "path": app.file_path().map(|path| path.display().to_string()),
+        "generation": app.source_sha256(),
+        "page_count": app.document().page_count(),
+        "pages": pages,
+        "current_page": app.cursor_page(),
+        "visible_page": app.visible_page(),
+        "zoom": app.zoom_percent(),
+        "viewport": {
+            "area": {
+                "x": app.viewport().area.x,
+                "y": app.viewport().area.y,
+                "width": app.viewport().area.width,
+                "height": app.viewport().area.height,
+            },
+            "cell": {
+                "width": app.viewport().cell.width,
+                "height": app.viewport().cell.height,
+            },
+            "x": app.viewport_offset.x,
+            "y": app.viewport_offset.y,
+            "width": app.viewport().width,
+            "height": app.viewport().height,
+        },
+    }));
+}
+
+fn control_error(control: &mut ControlServer, message: impl Into<String>) {
+    control.send(&json!({
+        "event": "error",
+        "schema": CONTROL_SCHEMA,
+        "message": message.into(),
+    }));
+}
+
+fn handle_control_command(app: &mut App, control: &mut ControlServer, command: &Value) -> bool {
+    match command.get("command").and_then(Value::as_str) {
+        Some("state") => {
+            send_state(app, control);
+            false
+        }
+        Some("ping") => {
+            control.send(&json!({"event": "pong", "schema": CONTROL_SCHEMA}));
+            false
+        }
+        Some("goto") => {
+            let Some(page_index) = command.get("page_index").and_then(Value::as_u64) else {
+                control_error(control, "goto requires an integer page_index");
+                return false;
+            };
+            let (Some(x), Some(y)) = (
+                command.get("x").and_then(Value::as_f64),
+                command.get("y").and_then(Value::as_f64),
+            ) else {
+                control_error(control, "goto requires numeric x and y");
+                return false;
+            };
+            if !x.is_finite() || !y.is_finite() {
+                control_error(control, "goto coordinates must be finite");
+                return false;
+            }
+            if let Some(expected) = command.get("expected_generation").and_then(Value::as_str)
+                && expected != app.source_sha256()
+            {
+                control.send(&json!({
+                    "event": "stale",
+                    "schema": CONTROL_SCHEMA,
+                    "generation": app.source_sha256(),
+                }));
+                return false;
+            }
+
+            let page_index = page_index as usize;
+            if !app.navigate_to_page_point(page_index, x as f32, y as f32) {
+                control_error(control, format!("invalid page index: {page_index}"));
+                return false;
+            }
+            control.send(&json!({
+                "event": "goto",
+                "schema": CONTROL_SCHEMA,
+                "ok": true,
+                "generation": app.source_sha256(),
+                "page_index": page_index,
+            }));
+            true
+        }
+        Some(other) => {
+            control_error(control, format!("unknown command: {other}"));
+            false
+        }
+        None => {
+            control_error(control, "missing command");
+            false
+        }
+    }
 }
 
 fn maybe_reload_document(
@@ -1034,6 +1258,7 @@ impl App {
         marks_path: Option<PathBuf>,
         source_sha256: Option<String>,
     ) -> Self {
+        let generation = source_sha256.clone().unwrap_or_default();
         let index = DocumentIndex::build(&document);
         let (mark_store, named_marks, marks_document_key, mark_store_error) =
             match (pdf_path.as_deref(), marks_path.as_ref()) {
@@ -1063,6 +1288,10 @@ impl App {
             };
         let mut app = Self {
             document,
+            source_sha256: generation,
+            pending_external_click: None,
+            pending_external_cursor: None,
+            external_highlight: None,
             doc_generation: 0,
             layout_cache: RefCell::new(None),
             index,
@@ -1149,6 +1378,7 @@ impl App {
         document: Document,
         source_sha256: Option<String>,
     ) {
+        let new_generation = source_sha256.clone();
         let viewport = self.viewport();
         let old_layout = self.document_layout_for(viewport);
         let old_center_x = self.viewport_offset.x.saturating_add(viewport.width / 2);
@@ -1168,6 +1398,10 @@ impl App {
             });
 
         self.document = document;
+        self.external_highlight = None;
+        if let Some(generation) = new_generation {
+            self.source_sha256 = generation;
+        }
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.layout_cache.borrow_mut().take();
         self.index = DocumentIndex::build(&self.document);
@@ -1369,6 +1603,207 @@ impl App {
         self.zoom_percent
     }
 
+    fn source_sha256(&self) -> &str {
+        &self.source_sha256
+    }
+
+    fn visible_page(&self) -> usize {
+        let viewport = self.viewport();
+        let layout = self.document_layout_for(viewport);
+        current_page_for_scroll(&layout, self.viewport_offset.y, viewport.height)
+    }
+
+    pub fn take_external_click(&mut self) -> Option<PagePoint> {
+        self.pending_external_click.take()
+    }
+
+    pub fn take_external_cursor(&mut self) -> Option<PagePoint> {
+        self.pending_external_cursor.take()
+    }
+
+    pub fn clear_expired_external_highlight(&mut self) -> bool {
+        if self
+            .external_highlight
+            .is_some_and(|highlight| Instant::now() >= highlight.until)
+        {
+            self.external_highlight = None;
+            self.bump_render_nonce();
+            return true;
+        }
+        false
+    }
+
+    fn current_cursor_point(&self) -> Option<PagePoint> {
+        let reference = self.current_ref();
+        let page_index = reference.page_index();
+        let page = self.document.pages.get(page_index)?;
+        let bbox = match reference {
+            DocumentRef::Page { .. } => page
+                .lines
+                .first()
+                .map(|line| line.bbox)
+                .unwrap_or(page.bbox),
+            DocumentRef::TextLine { line, .. } => page.lines.get(line)?.bbox,
+            DocumentRef::Glyph { line, glyph, .. } => page.lines.get(line)?.glyphs.get(glyph)?.bbox,
+            DocumentRef::Link { link, .. } => page.links.get(link)?.bbox,
+            DocumentRef::Image { image, .. } => page.images.get(image)?.bbox,
+        };
+        Some(PagePoint {
+            page_index,
+            x: bbox.x + bbox.width / 2.0,
+            y: bbox.y + bbox.height / 2.0,
+            page_width: page.bbox.width,
+            page_height: page.bbox.height,
+        })
+    }
+
+    pub fn page_point_at_cell(&self, column: u16, row: u16) -> Option<PagePoint> {
+        let viewport = self.viewport();
+        let area = viewport.area;
+        if column < area.x
+            || row < area.y
+            || column >= area.x.saturating_add(area.width)
+            || row >= area.y.saturating_add(area.height)
+        {
+            return None;
+        }
+
+        let x = u32::from(column - area.x)
+            .saturating_mul(u32::from(viewport.cell.width))
+            .saturating_add(self.viewport_offset.x);
+        let y = u32::from(row - area.y)
+            .saturating_mul(u32::from(viewport.cell.height))
+            .saturating_add(self.viewport_offset.y);
+        let layout = self.document_layout_for(viewport);
+
+        for page_layout in &layout.pages {
+            let page_left = page_left_px(viewport.width, page_layout.bitmap_width);
+            if x < page_left
+                || x >= page_left.saturating_add(page_layout.bitmap_width)
+                || y < page_layout.doc_y
+                || y >= page_layout.doc_y.saturating_add(page_layout.bitmap_height)
+            {
+                continue;
+            }
+            let page = self.document.pages.get(page_layout.page_index)?;
+            let relative_x = (x - page_left) as f32 / page_layout.bitmap_width.max(1) as f32;
+            let relative_y =
+                (y - page_layout.doc_y) as f32 / page_layout.bitmap_height.max(1) as f32;
+            return Some(PagePoint {
+                page_index: page_layout.page_index,
+                x: page.bbox.x + relative_x * page.bbox.width,
+                y: page.bbox.y + (1.0 - relative_y) * page.bbox.height,
+                page_width: page.bbox.width,
+                page_height: page.bbox.height,
+            });
+        }
+
+        None
+    }
+
+    fn set_text_cursor_at_page_point(
+        &mut self,
+        page_index: usize,
+        x: f32,
+        y: f32,
+    ) -> Option<PdfRect> {
+        let page = self.document.pages.get(page_index)?;
+        let mut best: Option<(usize, usize, PdfRect, f32)> = None;
+        for (line_index, line) in page.lines.iter().enumerate() {
+            for (glyph_index, glyph) in line.glyphs.iter().enumerate() {
+                let dx = glyph.bbox.x + glyph.bbox.width / 2.0 - x;
+                let dy = glyph.bbox.y + glyph.bbox.height / 2.0 - y;
+                let distance = dx * dx + dy * dy;
+                if best.is_none_or(|(_, _, _, best_distance)| distance < best_distance) {
+                    best = Some((line_index, glyph_index, glyph.bbox, distance));
+                }
+            }
+        }
+        let (line, glyph, bounds, _) = best?;
+        self.text_cursor = Some(TextCursor {
+            page: page_index,
+            line,
+            glyph,
+        });
+        self.focused_ref = None;
+        self.focused_image = None;
+        self.pending_image_copy = None;
+        Some(bounds)
+    }
+
+    /// Navigate to a PDF page point (bottom-left origin) without using text refs.
+    pub fn navigate_to_page_point(&mut self, page_index: usize, x: f32, y: f32) -> bool {
+        let Some(page) = self.document.pages.get(page_index) else {
+            return false;
+        };
+        let width = page.bbox.width.max(1.0);
+        let height = page.bbox.height.max(1.0);
+        let x = x.clamp(page.bbox.x, page.bbox.x + width);
+        let y = y.clamp(page.bbox.y, page.bbox.y + height);
+
+        self.mode = Mode::Normal;
+        self.presentation_page = None;
+        self.command_input.clear();
+        self.search_input.clear();
+        self.follow_input.clear();
+        self.follow_hints.clear();
+        self.visual_anchor = None;
+
+        let viewport = self.viewport();
+        let layout = self.document_layout_for(viewport);
+        let Some(page_layout) = layout.pages.get(page_index).copied() else {
+            return false;
+        };
+        let page_left = page_left_px(viewport.width, page_layout.bitmap_width);
+        let target_x = page_left.saturating_add(
+            (((x - page.bbox.x) / width) * page_layout.bitmap_width as f32)
+                .round()
+                .clamp(0.0, page_layout.bitmap_width as f32) as u32,
+        );
+        let target_y = page_layout.doc_y.saturating_add(
+            (((page.bbox.height - (y - page.bbox.y)) / height) * page_layout.bitmap_height as f32)
+                .round()
+                .clamp(0.0, page_layout.bitmap_height as f32) as u32,
+        );
+        let old_cursor = self.text_cursor;
+        let highlight = self.set_text_cursor_at_page_point(page_index, x, y);
+        if let Some(bounds) = highlight {
+            let cursor = self.text_cursor.expect("text cursor was just set");
+            self.external_highlight = Some(ExternalHighlight {
+                page_index,
+                bounds,
+                cursor,
+                until: Instant::now() + EXTERNAL_HIGHLIGHT_DURATION,
+            });
+        }
+
+        let mut scrolled = false;
+        let anchor =
+            self.viewport_offset.y as f32 + viewport.height as f32 * EXTERNAL_ANCHOR_FRACTION;
+        let dead_zone = viewport.height as f32 * EXTERNAL_DEAD_ZONE_FRACTION;
+        let target_y = target_y as f32;
+        if target_y < anchor - dead_zone || target_y > anchor + dead_zone {
+            self.viewport_offset.y =
+                (target_y - viewport.height as f32 * EXTERNAL_ANCHOR_FRACTION).max(0.0) as u32;
+            scrolled = true;
+        }
+        if target_x < self.viewport_offset.x
+            || target_x > self.viewport_offset.x.saturating_add(viewport.width)
+        {
+            self.viewport_offset.x = target_x.saturating_sub(viewport.width / 2);
+            scrolled = true;
+        }
+        if scrolled {
+            self.clamp_viewport_offset_with(&layout, viewport);
+        }
+
+        if self.text_cursor != old_cursor || scrolled || highlight.is_some() {
+            self.bump_render_nonce();
+        }
+        self.status = self.default_status();
+        true
+    }
+
     pub fn dark_mode(&self) -> bool {
         self.dark_mode
     }
@@ -1443,6 +1878,14 @@ impl App {
     }
 
     pub fn cursor_bounds_for_page(&self, page: usize) -> Option<PdfRect> {
+        if let Some(highlight) = self.external_highlight
+            && highlight.page_index == page
+            && Instant::now() < highlight.until
+            && self.current_text_cursor() == highlight.cursor
+        {
+            return Some(expand_highlight(highlight.bounds));
+        }
+
         if matches!(
             self.mode,
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock
@@ -1765,6 +2208,9 @@ impl App {
 
     fn handle_normal_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.pending_external_click = self.page_point_at_cell(mouse.column, mouse.row);
+            }
             MouseEventKind::ScrollUp if mouse.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.adjust_zoom_at_mouse(mouse, MOUSE_ZOOM_STEP_PERCENT)
             }
@@ -1813,6 +2259,9 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char('s') => {
+                self.pending_external_cursor = self.current_cursor_point();
+            }
             KeyCode::Esc if self.focused_image.is_some() => self.clear_image_focus(),
             KeyCode::Esc => self.clear_search_highlight_and_reset(),
             KeyCode::Char('q') => self.should_quit = true,

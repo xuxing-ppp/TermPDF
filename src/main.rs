@@ -40,7 +40,8 @@ fn run_view(options: PdfBackendOptions) -> color_eyre::Result<()> {
     let kitty_probe = termpdf::kitty::probe_kitty_graphics(Duration::from_millis(150));
     let run_options = RunOptions::new(options.watch_mode)
         .with_kitty_override(options.kitty_override)
-        .with_kitty_probe(kitty_probe);
+        .with_kitty_probe(kitty_probe)
+        .with_control_socket(options.control_socket);
     ratatui::run(|terminal| run(terminal, &mut app, &backend, &mut session, run_options))?;
 
     Ok(())

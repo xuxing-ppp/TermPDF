@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use termpdf::app::{App, Mode};
-use termpdf::document::{Document, LinkTarget, Page, PageLink, PdfImage, PdfMatrix, PdfRect};
+use termpdf::document::{
+    Document, Glyph, LinkTarget, Page, PageLink, PdfImage, PdfLine, PdfMatrix, PdfRect,
+};
 use termpdf::render::{CellPixels, ViewportPixels, build_document_layout, current_page_for_scroll};
 
 #[test]
@@ -1248,4 +1250,179 @@ fn current_view_anchor(app: &App) -> ViewAnchor {
             / page_layout.bitmap_height.max(1) as f32)
             .clamp(0.0, 1.0),
     }
+}
+
+fn tall_page(page: usize, bbox: PdfRect) -> Page {
+    let glyphs = vec![
+        Glyph {
+            ch: 'A',
+            bbox: PdfRect::new(bbox.x + 10.0, bbox.y + bbox.height - 30.0, 10.0, 20.0),
+            page,
+        },
+        Glyph {
+            ch: 'B',
+            bbox: PdfRect::new(bbox.x + 10.0, bbox.y + bbox.height / 2.0, 10.0, 20.0),
+            page,
+        },
+        Glyph {
+            ch: 'C',
+            bbox: PdfRect::new(bbox.x + 10.0, bbox.y + 20.0, 10.0, 20.0),
+            page,
+        },
+    ];
+    Page {
+        lines: vec![PdfLine {
+            bbox: PdfRect::new(bbox.x + 10.0, bbox.y + 20.0, 10.0, bbox.height - 50.0),
+            glyphs,
+        }],
+        bbox,
+        links: Vec::new(),
+        images: Vec::new(),
+    }
+}
+
+fn tall_document() -> Document {
+    Document {
+        outline: Vec::new(),
+        pages: vec![
+            tall_page(0, PdfRect::new(0.0, 0.0, 200.0, 400.0)),
+            tall_page(1, PdfRect::new(0.0, 0.0, 200.0, 400.0)),
+        ],
+    }
+}
+
+fn wide_document() -> Document {
+    Document {
+        outline: Vec::new(),
+        pages: vec![tall_page(0, PdfRect::new(0.0, 0.0, 1000.0, 400.0))],
+    }
+}
+
+fn offset_document() -> Document {
+    Document {
+        outline: Vec::new(),
+        pages: vec![tall_page(0, PdfRect::new(50.0, 40.0, 200.0, 400.0))],
+    }
+}
+
+#[test]
+fn external_navigation_anchors_targets_outside_the_dead_zone() {
+    let mut app = App::new(tall_document());
+
+    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert_eq!(app.viewport_offset().y, 60);
+
+    // The target is now inside the dead zone around the anchor, so the
+    // viewport must not move again.
+    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert_eq!(app.viewport_offset().y, 60);
+}
+
+#[test]
+fn external_navigation_respects_top_and_bottom_page_boundaries() {
+    let mut app = App::new(tall_document());
+
+    assert!(app.navigate_to_page_point(0, 100.0, 395.0));
+    assert_eq!(app.viewport_offset().y, 0);
+
+    assert!(app.navigate_to_page_point(1, 100.0, 10.0));
+    let offset = app.viewport_offset().y;
+    assert_eq!(offset, 424);
+    assert!(offset <= 814 && 814 < offset + 400);
+}
+
+#[test]
+fn external_navigation_scrolls_horizontally_only_when_needed() {
+    let mut app = App::new(wide_document());
+
+    assert!(app.navigate_to_page_point(0, 900.0, 200.0));
+    assert_eq!(app.viewport_offset().x, 200);
+
+    let before = app.viewport_offset().x;
+    assert!(app.navigate_to_page_point(0, 500.0, 200.0));
+    assert_eq!(app.viewport_offset().x, before);
+}
+
+#[test]
+fn external_navigation_uses_page_relative_coordinates_with_nonzero_origin() {
+    let mut app = App::new(offset_document());
+
+    assert!(app.navigate_to_page_point(0, 150.0, 240.0));
+    assert_eq!(app.text_cursor().glyph, 1);
+}
+
+#[test]
+fn external_navigation_ignores_unknown_pages() {
+    let mut app = App::new(tall_document());
+    assert!(!app.navigate_to_page_point(2, 10.0, 10.0));
+}
+
+#[test]
+fn page_point_at_cell_maps_visible_cells_and_skips_gaps() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+
+    let point = app.page_point_at_cell(50, 7).expect("centre cell");
+    assert_eq!(point.page_index, 0);
+    assert!((point.x - 100.0).abs() < 0.01, "{point:?}");
+    assert!((point.y - 200.0).abs() < 0.01, "{point:?}");
+
+    assert!(app.page_point_at_cell(50, 17).is_none());
+    assert!(app.page_point_at_cell(50, 18).is_none());
+    assert_eq!(app.page_point_at_cell(50, 19).unwrap().page_index, 1);
+}
+
+#[test]
+fn keyboard_navigation_event_reports_the_native_cursor() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+
+    app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+    let point = app.take_external_cursor().expect("cursor event");
+    assert_eq!(point.page_index, 0);
+    assert!((point.x - 15.0).abs() < 0.01, "{point:?}");
+    assert!((point.y - 210.0).abs() < 0.01, "{point:?}");
+}
+
+#[test]
+fn external_highlight_is_localized_replaced_and_does_not_select_text() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+
+    let glyph = app.document().pages[0].lines[0].glyphs[1].bbox;
+    let first = app.cursor_bounds_for_page(0).expect("highlight");
+    assert_eq!(first.width, glyph.width + 6.0);
+    assert_eq!(first.height, glyph.height + 6.0);
+    assert!(app.selection_ranges().is_empty());
+
+    assert!(app.navigate_to_page_point(0, 100.0, 20.0));
+    let second = app.cursor_bounds_for_page(0).expect("replaced highlight");
+    assert!(second.y < first.y);
+}
+
+#[test]
+fn external_highlight_expires_without_changing_the_cursor() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    let transient = app.cursor_bounds_for_page(0).expect("highlight");
+    let glyph = app.document().pages[0].lines[0].glyphs[1].bbox;
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(app.clear_expired_external_highlight());
+
+    let normal = app.cursor_bounds_for_page(0).expect("native cursor");
+    assert_eq!(normal.width, glyph.width);
+    assert!(transient.width > normal.width);
+}
+
+#[test]
+fn document_replacement_invalidates_the_external_highlight() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert!(app.cursor_bounds_for_page(0).unwrap().width > 10.0);
+
+    app.replace_document_preserving_view_position(tall_document());
+    let glyph = app.document().pages[0].lines[0].glyphs[app.text_cursor().glyph].bbox;
+    assert_eq!(app.cursor_bounds_for_page(0).unwrap().width, glyph.width);
+    assert!(!app.clear_expired_external_highlight());
 }
