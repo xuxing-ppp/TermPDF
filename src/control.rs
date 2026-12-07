@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 
 const MAX_BUFFER: usize = 1 << 20;
 const MAX_COMMANDS: usize = 64;
+const MAX_ACCEPTS_PER_POLL: usize = 8;
 const MAX_PATH_BYTES: usize = 100;
+const PROBE_TIMEOUT_MS: libc::c_int = 100;
 
 pub struct ControlServer {
     listener: UnixListener,
@@ -33,20 +35,19 @@ struct Client {
     closed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketProbe {
+    Active,
+    Stale,
+    Unknown,
+}
+
 impl ControlServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
-        if path.as_os_str().as_bytes().len() > MAX_PATH_BYTES {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "control socket path is too long ({} bytes, max {MAX_PATH_BYTES})",
-                    path.as_os_str().as_bytes().len()
-                ),
-            ));
-        }
-        validate_parent(path)?;
+        let path = resolve_socket_path(path)?;
+        validate_parent(&path)?;
 
-        if let Ok(metadata) = fs::symlink_metadata(path) {
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
             if !metadata.file_type().is_socket() {
                 return Err(io::Error::new(
                     ErrorKind::AlreadyExists,
@@ -59,42 +60,62 @@ impl ControlServer {
                     "control socket is owned by another user",
                 ));
             }
-            match UnixStream::connect(path) {
-                Ok(_) => {
+            match probe_socket(&path) {
+                SocketProbe::Active => {
                     return Err(io::Error::new(
                         ErrorKind::AddrInUse,
                         "control socket is already in use",
                     ));
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::ConnectionRefused
-                            | ErrorKind::NotFound
-                            | ErrorKind::ConnectionReset
-                            | ErrorKind::AddrNotAvailable
-                    ) =>
-                {
-                    fs::remove_file(path)?;
+                SocketProbe::Stale => {
+                    // Refuse to unlink: validation, probing, and unlinking cannot be
+                    // made atomic against a concurrent starter. The operator can
+                    // remove a clearly stale socket explicitly.
+                    if fs::symlink_metadata(&path).is_ok() {
+                        return Err(io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            format!(
+                                "stale control socket exists at {}; remove it if no viewer is running",
+                                path.display()
+                            ),
+                        ));
+                    }
                 }
-                Err(error) => return Err(error),
+                SocketProbe::Unknown => {
+                    return Err(io::Error::new(
+                        ErrorKind::AddrNotAvailable,
+                        "cannot verify whether the existing control socket is active; remove it if no viewer is running",
+                    ));
+                }
             }
         }
 
-        let listener = UnixListener::bind(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
-        let metadata = fs::symlink_metadata(path)?;
-        Ok(Self {
+        // Keep the initial mode private even before the explicit chmod below.
+        let old_umask = unsafe { libc::umask(0o177) };
+        let listener = UnixListener::bind(&path);
+        unsafe { libc::umask(old_umask) };
+        let listener = listener?;
+
+        let identity = match socket_identity(&path) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+        };
+        let server = Self {
             listener,
-            path: path.to_path_buf(),
-            identity: (metadata.dev(), metadata.ino()),
+            path,
+            identity,
             client: None,
             commands: VecDeque::new(),
-        })
+        };
+        server.listener.set_nonblocking(true)?;
+        fs::set_permissions(&server.path, fs::Permissions::from_mode(0o600))?;
+        Ok(server)
     }
 
-    /// Accept a client if idle and collect complete command lines.
+    /// Accept a bounded number of clients and collect complete command lines.
     pub fn poll(&mut self) -> io::Result<Vec<Value>> {
         self.accept();
 
@@ -102,9 +123,12 @@ impl ControlServer {
         if let Some(client) = self.client.as_mut() {
             client.read_available()?;
             client.flush();
-            lines = client.take_lines();
             if client.closed {
                 self.client = None;
+                self.commands.clear();
+                lines.clear();
+            } else {
+                lines = client.take_lines();
             }
         }
 
@@ -123,6 +147,7 @@ impl ControlServer {
                 Ok(value) => self.commands.push_back(value),
                 Err(error) => self.send(&json!({
                     "event": "error",
+                    "schema": "termpdf.control.v1",
                     "message": format!("invalid json: {error}"),
                 })),
             }
@@ -145,13 +170,11 @@ impl ControlServer {
     }
 
     fn accept(&mut self) {
-        loop {
-            let Ok((stream, _)) = self.listener.accept() else {
+        for _ in 0..MAX_ACCEPTS_PER_POLL {
+            let Ok((mut stream, _)) = self.listener.accept() else {
                 return;
             };
             if self.client.is_some() {
-                let _ = stream.set_nonblocking(true);
-                let mut stream = stream;
                 let _ = stream.write_all(
                     b"{\"event\":\"error\",\"schema\":\"termpdf.control.v1\",\"message\":\"control socket busy\"}\n",
                 );
@@ -181,37 +204,150 @@ impl Drop for ControlServer {
     }
 }
 
-fn current_uid() -> u32 {
-    unsafe { libc::geteuid() }
+fn resolve_socket_path(path: &Path) -> io::Result<PathBuf> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(ErrorKind::InvalidInput, "control socket path has no parent")
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "control socket path has no file name",
+        )
+    })?;
+    let parent = fs::canonicalize(parent)?;
+    let resolved = parent.join(file_name);
+    let length = resolved.as_os_str().as_bytes().len();
+    if length > MAX_PATH_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("control socket path is too long ({length} bytes, max {MAX_PATH_BYTES})"),
+        ));
+    }
+    Ok(resolved)
 }
 
 fn validate_parent(path: &Path) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(ErrorKind::InvalidInput, "control socket path has no parent")
     })?;
-    let parent = fs::canonicalize(parent)?;
-    let metadata = fs::metadata(&parent)?;
+    let metadata = fs::metadata(parent)?;
     if !metadata.is_dir() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "control socket parent is not a directory",
         ));
     }
-    let mode = metadata.permissions().mode();
-    let sticky = mode & 0o1000 != 0;
-    if metadata.uid() != current_uid() && !sticky {
+    if metadata.uid() != current_uid() {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "control socket parent is owned by another user",
+            "control socket parent must be owned by the current user",
         ));
     }
-    if mode & 0o022 != 0 && !sticky {
+    if metadata.permissions().mode() & 0o077 != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "control socket parent is group- or world-writable",
+            "control socket parent must not grant group or world permissions",
         ));
     }
     Ok(())
+}
+
+fn current_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn probe_socket(path: &Path) -> SocketProbe {
+    let bytes = path.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= address.sun_path.len() {
+        return SocketProbe::Unknown;
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            address.sun_path.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    let length =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return SocketProbe::Unknown;
+    }
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            libc::close(fd);
+            return SocketProbe::Unknown;
+        }
+        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+        if fd_flags < 0 || libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) < 0 {
+            libc::close(fd);
+            return SocketProbe::Unknown;
+        }
+    }
+
+    let result = unsafe {
+        let connect = libc::connect(
+            fd,
+            &address as *const libc::sockaddr_un as *const libc::sockaddr,
+            length,
+        );
+        if connect == 0 {
+            SocketProbe::Active
+        } else {
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::ECONNREFUSED) | Some(libc::ENOENT) => SocketProbe::Stale,
+                Some(libc::EAGAIN) => SocketProbe::Active,
+                Some(libc::EINPROGRESS) | Some(libc::EALREADY) => probe_connect_result(fd),
+                _ => SocketProbe::Unknown,
+            }
+        }
+    };
+    unsafe {
+        libc::close(fd);
+    }
+    result
+}
+
+fn probe_connect_result(fd: libc::c_int) -> SocketProbe {
+    let mut descriptor = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut descriptor, 1, PROBE_TIMEOUT_MS) };
+    if ready <= 0 {
+        return SocketProbe::Unknown;
+    }
+
+    let mut error: libc::c_int = 0;
+    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            &mut error as *mut libc::c_int as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return SocketProbe::Unknown;
+    }
+    match error {
+        0 => SocketProbe::Active,
+        libc::ECONNREFUSED | libc::ENOENT => SocketProbe::Stale,
+        _ => SocketProbe::Unknown,
+    }
 }
 
 impl Client {
@@ -408,15 +544,73 @@ mod tests {
     }
 
     #[test]
-    fn bind_recovers_a_stale_socket() {
+    fn bind_refuses_a_stale_socket_without_unlinking_it() {
         let dir = private_dir();
         let path = dir.path().join("control.sock");
         drop(UnixListener::bind(&path).expect("stale listener"));
         assert!(path.exists());
 
-        let server = ControlServer::bind(&path).expect("recover");
-        assert!(!server.is_connected());
+        let error = match ControlServer::bind(&path) {
+            Ok(_) => panic!("must not unlink a stale socket automatically"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("stale"));
+        assert!(path.exists());
+
+        fs::remove_file(&path).expect("manual cleanup");
+        let server = ControlServer::bind(&path).expect("bind after cleanup");
         drop(server);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn bind_refuses_an_active_socket() {
+        let dir = private_dir();
+        let path = dir.path().join("control.sock");
+        let server = ControlServer::bind(&path).expect("bind");
+
+        let error = match ControlServer::bind(&path) {
+            Ok(_) => panic!("must not replace an active socket"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::AddrInUse);
+        assert!(path.exists());
+
+        drop(server);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn concurrent_startup_has_exactly_one_winner() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = private_dir();
+        let path = dir.path().join("control.sock");
+        let barrier = Arc::new(Barrier::new(2));
+        let handles = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let result = ControlServer::bind(&path);
+                    barrier.wait();
+                    result
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        for result in results {
+            if let Ok(server) = result {
+                drop(server);
+            }
+        }
         assert!(!path.exists());
     }
 
@@ -486,6 +680,24 @@ mod tests {
     }
 
     #[test]
+    fn commands_from_a_closed_connection_are_discarded() {
+        use std::net::Shutdown;
+
+        let dir = private_dir();
+        let path = dir.path().join("control.sock");
+        let mut server = ControlServer::bind(&path).expect("bind");
+        let mut client = connect(&path);
+        server.poll().expect("accept");
+
+        client
+            .write_all(b"{\"command\":\"ping\"}\n")
+            .expect("write");
+        client.shutdown(Shutdown::Write).expect("shutdown");
+        assert!(server.poll().expect("poll").is_empty());
+        assert!(!server.is_connected());
+    }
+
+    #[test]
     fn a_disconnected_client_can_reconnect() {
         let dir = private_dir();
         let path = dir.path().join("control.sock");
@@ -529,6 +741,28 @@ mod tests {
         }
         writer.join().expect("writer");
         assert!(!server.is_connected());
+    }
+
+    #[test]
+    fn slow_reader_is_disconnected_after_the_write_buffer_limit() {
+        let dir = private_dir();
+        let path = dir.path().join("control.sock");
+        let mut server = ControlServer::bind(&path).expect("bind");
+        let client = connect(&path);
+        server.poll().expect("accept");
+
+        for _ in 0..300 {
+            server.send(&json!({
+                "event": "test",
+                "schema": "termpdf.control.v1",
+                "data": "x".repeat(8192),
+            }));
+            if !server.is_connected() {
+                break;
+            }
+        }
+        assert!(!server.is_connected());
+        drop(client);
     }
 
     #[test]
