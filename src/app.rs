@@ -487,6 +487,7 @@ pub fn run(
     let mut cached_window: Option<terminal::WindowSize> = None;
     let mut last_image_key: Option<(u64, Rect, (u16, u16, u16, u16), Option<usize>)> = None;
     let mut invalidate_kitty_images = false;
+    let mut reload_kitty_images = false;
     let allow_kitty_crop =
         std::env::var_os("TERMPDF_KITTY_CROP").as_deref() != Some(OsStr::new("0"));
     let mut watch_state = if options.watch_mode {
@@ -564,6 +565,14 @@ pub fn run(
                         last_image_key = None;
                         invalidate_kitty_images = false;
                     }
+                    if reload_kitty_images {
+                        // A document reload keeps the old terminal images visible
+                        // until the next frame transmits and places the new page
+                        // images. Retire the old image IDs at the end of that frame.
+                        layered_renderer.invalidate_document();
+                        last_image_key = None;
+                        reload_kitty_images = false;
+                    }
 
                     if outline_open && !outline_open_prev {
                         let stdout = io::stdout();
@@ -623,7 +632,7 @@ pub fn run(
                         "page_count": app.document().page_count(),
                     }));
                 }
-                invalidate_kitty_images = true;
+                reload_kitty_images = true;
                 needs_tui_redraw = true;
                 continue;
             }
