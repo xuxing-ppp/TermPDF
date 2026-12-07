@@ -12,7 +12,10 @@ It focuses on reader-oriented navigation for kitty-compatible terminals, with im
 
 - Added an optional Unix control socket for generic external navigation and cursor/click events.
 - Normalized rotated pages and nonzero page-box origins so extracted text, links, images, overlays, and control coordinates match the rendered page.
-- Added transient destination highlighting and anchor-based viewport positioning for external navigation requests.
+- Added a screen-relative destination ring and 40% anchor / 6% dead-zone defaults for external navigation, with optional per-request anchor, dead-zone, feedback-duration, and indicator-size settings.
+- Declined external navigation while an incompatible TermPDF interaction is active instead of clearing search, command, follow, visual, or presentation state.
+- Fixed cross-page local-link destinations to use the destination page's rotation and page box.
+- Skipped the Kitty graphics probe in text-only mode and tightened probe reply detection so terminal responses cannot become stray keyboard input.
 
 ### 0.5.1
 
@@ -241,10 +244,13 @@ termpdf path/to/file.pdf --watch --control-socket /tmp/termpdf.sock
 
 The protocol is newline-delimited JSON and is editor-independent. It exposes
 the loaded document generation, viewport state, external `goto` requests, and
-mouse-click and native-cursor events. The socket is disabled by default, uses
-mode `0600`, and never opens a network port. See
-[docs/control-socket.md](docs/control-socket.md) for the protocol, coordinate
-conventions, reload semantics, and security limits.
+mouse-click and native-cursor events. Navigation defaults can be adjusted per
+request for anchor, dead zone, feedback duration, and indicator size, and
+feedback can be disabled. The socket is disabled by default, uses a private
+parent directory, sets mode `0600`, and never opens a network port. See
+[docs/control-socket.md](docs/control-socket.md) for the protocol, optional
+settings, coordinate conventions, reload semantics, use cases, and security
+limits.
 
 ## Layout Pack Extraction
 

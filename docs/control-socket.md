@@ -1,41 +1,57 @@
 # External control socket
 
 TermPDF can expose an optional, editor-independent control socket so external
-tools can navigate the open viewer and receive cursor and click events. The
-interface is deliberately small: it does not know about Typst, Tinymist,
-Neovim, or any other editor.
+tools can navigate the open viewer and receive document cursor and click
+events. The interface is deliberately small and does not know about Typst,
+LaTeX, SyncTeX, Neovim, reference managers, or any other consumer.
 
 The socket is disabled by default and never opens a network port.
+
+## Use cases
+
+- LaTeX/SyncTeX or other source editors that map source positions to PDF points.
+- Document search and indexing tools that reveal a match in an open viewer.
+- Annotation and review tools that jump to a page region.
+- Reference managers and reading-list tools that open a cited passage.
+- Scripted QA and document inspection tools that need the native text cursor or
+  a page click in PDF coordinates.
+
+These are examples, not supported integrations. The protocol exposes generic
+document navigation, not source-code semantics.
 
 ## Invocation
 
 ```sh
-termpdf document.pdf --control-socket /tmp/termpdf.sock
+termpdf document.pdf --control-socket /run/user/1000/termpdf.sock
 ```
 
 Use `--watch` as well to receive `reload` events while the PDF is replaced:
 
 ```sh
-termpdf document.pdf --watch --control-socket /tmp/termpdf.sock
+termpdf document.pdf --watch --control-socket /run/user/1000/termpdf.sock
 ```
 
 The socket is available on Unix platforms. On other platforms, passing
 `--control-socket` reports that the control socket is unsupported and exits;
 omitting it leaves ordinary viewer behavior unchanged.
 
-The socket path must be at most 100 bytes. Its parent directory must exist, be
-owned by the current user, and must not be group- or world-writable unless it
-is a sticky directory such as `/tmp`.
+The socket path must be at most 100 bytes after resolving the parent directory.
+The parent directory must be owned by the current user and must not grant group
+or world permissions. Use a private runtime directory such as
+`$XDG_RUNTIME_DIR`, not a shared sticky directory such as `/tmp`.
+
+TermPDF resolves the parent directory before binding and cleanup, so the socket
+actually used is the canonical path. The filename component is preserved.
 
 ## Protocol
 
 The protocol is newline-delimited JSON over a Unix domain socket. Every
 message is one JSON object on one line. The schema identifier is
-`termpdf.control.v1`.
+`termpdf.control.v1`; every command response and event includes it.
 
 There is exactly one client connection at a time. A second connection receives
-a `busy` error and is closed. Command and event lines are independent; a
-client may send several commands before reading events.
+a `busy` error and is closed. Command and event lines are independent; a client
+may send several commands before reading events.
 
 ### Commands
 
@@ -61,12 +77,30 @@ displayed page. Page rotation and nonzero page-box origins are normalized so
 that the coordinates match the rendered page. The `state` event reports each
 page's displayed bounding box, so clients do not need to assume a page size.
 
+### Optional navigation settings
+
+`goto` accepts four optional fields. They are per-request preferences, not
+global configuration, and default to the values shown here:
+
+| Field | Default | Range | Meaning |
+| --- | ---: | ---: | --- |
+| `anchor` | `0.40` | `0..1` | Vertical viewport anchor from the top. |
+| `dead_zone` | `0.06` | `0..0.5` | Half-height of the no-scroll zone around the anchor, as a fraction of the usable viewport. |
+| `feedback_ms` | `1000` | `0..10000` | Destination indicator lifetime. `0` disables visual feedback. |
+| `indicator_px` | automatic | `8..64` | Outer indicator size in screen pixels. |
+
+Invalid types, non-finite values, or out-of-range values produce an `error`
+event and leave the viewer unchanged. Clients that do not use these fields get
+the preferred defaults. The values are deliberately not global settings: the
+protocol does not impose one editor's interaction policy on every consumer.
+
 ### Events
 
 ```json
 {"event": "pong", "schema": "termpdf.control.v1"}
 {"event": "error", "schema": "termpdf.control.v1", "message": "unknown command: ..."}
-{"event": "goto", "schema": "termpdf.control.v1", "ok": true, "generation": "6f1c...", "page_index": 0}
+{"event": "goto", "schema": "termpdf.control.v1", "ok": true, "generation": "6f1c...",
+ "page_index": 0, "x": 100.0, "y": 200.0, "text_cursor": true}
 {"event": "stale", "schema": "termpdf.control.v1", "generation": "6f1c..."}
 {"event": "reload", "schema": "termpdf.control.v1", "generation": "6f1c...", "page_count": 6}
 {"event": "click", "schema": "termpdf.control.v1", "generation": "6f1c...",
@@ -76,6 +110,11 @@ page's displayed bounding box, so clients do not need to assume a page size.
  "page_index": 2, "x": 120.5, "y": 300.25,
  "page_width": 595.0, "page_height": 842.0}
 ```
+
+The successful `goto` response reports the resolved page position and whether
+a native text cursor was found. On a glyph-free page, `text_cursor` is `false`
+and the position is the requested page point; the destination indicator is
+still shown at that point when feedback is enabled.
 
 The `state` response includes:
 
@@ -103,9 +142,40 @@ non-document regions emit nothing.
 current native text cursor position. No other Normal-mode binding uses `s`.
 
 Both events use the same bottom-left page coordinate convention as `goto`, and
-both carry the generation of the loaded document. They are dropped when no
-client is connected. The control interface does not change native scrolling,
+both carry the generation of the loaded document. They report document
+positions; consumers decide what those positions mean. They are dropped when
+no client is connected. The control interface does not change native scrolling,
 selection, link following, or presentation behavior.
+
+## Navigation behavior
+
+A successful external `goto` is accepted only in Normal mode. If TermPDF is in
+Search, Command, Outline, Follow, Set Mark, Jump Mark, Visual, or Presentation
+mode, the request is declined with an `error` event. The active interaction,
+selection, and input buffer are preserved. Clients should leave the viewer in
+Normal mode or retry after the interaction ends.
+
+In Normal mode, external navigation:
+
+- moves the native text cursor to the nearest glyph;
+- leaves the cursor's normal highlight independent from the destination marker;
+- places the resolved position near the vertical anchor when it is outside the
+  dead zone;
+- keeps the viewport when the position is already inside the dead zone;
+- clamps scrolling at document boundaries;
+- preserves zoom;
+- scrolls horizontally only when the target is outside the horizontal viewport.
+
+The destination indicator is a localized amber ring with a translucent halo,
+centered on the resolved glyph or page point. Its outer size is measured in
+screen pixels, so it remains approximately the same apparent size at different
+PDF zoom levels. The indicator does not select text and does not highlight an
+entire line. A new navigation replaces it; expiry, document reload, and viewer
+exit clear it.
+
+The current implementation is intentionally static. Animating the pulse would
+require repeated overlay-frame rebuilds and Kitty image updates; the static ring
+provides clear feedback at one overlay update per navigation.
 
 ## Generation and reload semantics
 
@@ -123,50 +193,42 @@ A `goto` without `expected_generation` is always evaluated against the
 currently loaded document. Clients that require a specific revision should
 send `expected_generation` and treat `stale` as a retry signal.
 
-## External navigation feedback
+## Socket lifecycle and security
 
-A successful external `goto` moves the native text cursor, not a separate
-cursor system. It then:
-
-- highlights the destination glyph for about one second with a small margin;
-- replaces any previous transient highlight;
-- leaves text selection state untouched;
-- restores the normal cursor appearance after the highlight expires;
-- invalidates the highlight when the document reloads.
-
-Viewport positioning uses a vertical anchor at roughly 35% of the usable PDF
-viewport with a dead zone of roughly 7% above and below it. A target outside
-the dead zone is scrolled to the anchor even when it was already visible.
-A target inside the dead zone keeps the current viewport and relies on the
-cursor and highlight for feedback. Page boundaries are respected, zoom is
-preserved, and horizontal scrolling only happens when the target is outside
-the horizontal viewport.
-
-These numeric defaults are intentionally internal. The protocol does not expose
-per-request viewport tuning; the behavior is consistent for every integration.
-
-## Socket lifecycle and limits
-
-- The socket file is created with mode `0600` and is unlinked on normal exit.
-- An existing path is never unlinked unless it is a socket owned by the current
-  user and connecting to it fails with a stale-socket error.
-- If the path was replaced after binding, normal cleanup leaves the replacement
-  untouched.
-- A killed process may leave a stale socket; the next viewer recovers it.
+- The parent directory must be private to the current user (no group or world
+  permission bits). Socket permissions are set to `0600` and the initial bind
+  runs under a restrictive umask. Directory permissions are the primary access
+  control; socket mode is defense in depth.
+- The socket is bound and later removed at its canonical parent path.
+- A regular file or a socket owned by another user at the path is never
+  removed; startup fails closed.
+- If a same-user socket already exists, TermPDF performs a bounded
+  nonblocking probe. An active socket is reported as in use.
+- A stale same-user socket is **not** unlinked automatically. The error names
+  the path; remove it only after confirming that no viewer is running. This
+  avoids validation/probe/unlink races and accidental removal of a concurrently
+  started viewer.
+- Cleanup removes the path only when its device/inode still matches the socket
+  this process bound.
 - Reads and writes are nonblocking.
+- At most 8 pending connections are accepted per event-loop pass.
 - The read buffer is bounded to 1 MiB. A client that sends an oversized line is
   disconnected.
 - At most 64 complete commands are processed per poll. Exceeding the queue
   disconnects the client instead of buffering without bound.
 - A slow client that fills the 1 MiB write buffer is disconnected; events are
   never allowed to grow without bound.
-- Malformed JSON and unknown commands produce an `error` event without closing
-  the connection.
-- Client disconnect and reconnect are supported; events emitted while no client
-  is connected are discarded.
+- Malformed JSON, invalid fields, and unknown commands produce an `error` event
+  without closing the connection.
+- Client disconnect and reconnect are supported. Commands read from a connection
+  that has already closed are discarded; events emitted while no client is
+  connected are discarded.
+
+Same-user processes can still interfere with a private directory. The design
+does not claim protection against a malicious same-user process.
 
 ## Compatibility
 
-When `--control-socket` is omitted, TermPDF creates no socket and behaves
-exactly as before. The protocol is versioned by the `schema` field and is
-expected to remain additive within `termpdf.control.v1`.
+When `--control-socket` is omitted, TermPDF creates no socket and behaves as
+before. The protocol is versioned by the `schema` field and is expected to
+remain additive within `termpdf.control.v1`.
