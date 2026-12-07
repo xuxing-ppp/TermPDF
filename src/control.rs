@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 const MAX_BUFFER: usize = 1 << 20;
 const MAX_COMMANDS: usize = 64;
+const MAX_LINES_PER_POLL: usize = 64;
 const MAX_ACCEPTS_PER_POLL: usize = 8;
 const MAX_PATH_BYTES: usize = 100;
 const PROBE_TIMEOUT_MS: libc::c_int = 100;
@@ -132,6 +133,17 @@ impl ControlServer {
             }
         }
 
+        if lines.len() > MAX_LINES_PER_POLL {
+            self.send(&json!({
+                "event": "error",
+                "schema": "termpdf.control.v1",
+                "message": "too many control messages",
+            }));
+            self.client = None;
+            self.commands.clear();
+            return Ok(Vec::new());
+        }
+
         for line in lines {
             if self.commands.len() >= MAX_COMMANDS {
                 self.send(&json!({
@@ -145,11 +157,17 @@ impl ControlServer {
             }
             match serde_json::from_slice::<Value>(&line) {
                 Ok(value) => self.commands.push_back(value),
-                Err(error) => self.send(&json!({
-                    "event": "error",
-                    "schema": "termpdf.control.v1",
-                    "message": format!("invalid json: {error}"),
-                })),
+                Err(error) => {
+                    self.send(&json!({
+                        "event": "error",
+                        "schema": "termpdf.control.v1",
+                        "message": format!("invalid json: {error}"),
+                    }));
+                    if self.client.is_none() {
+                        self.commands.clear();
+                        break;
+                    }
+                }
             }
         }
 
@@ -161,6 +179,7 @@ impl ControlServer {
             client.queue_event(event);
             if client.closed {
                 self.client = None;
+                self.commands.clear();
             }
         }
     }
@@ -175,7 +194,8 @@ impl ControlServer {
                 return;
             };
             if self.client.is_some() {
-                let _ = stream.write_all(
+                let _ = stream.set_nonblocking(true);
+                let _ = stream.write(
                     b"{\"event\":\"error\",\"schema\":\"termpdf.control.v1\",\"message\":\"control socket busy\"}\n",
                 );
                 continue;
@@ -741,6 +761,25 @@ mod tests {
         }
         writer.join().expect("writer");
         assert!(!server.is_connected());
+    }
+
+    #[test]
+    fn malformed_lines_are_bounded_per_poll() {
+        let dir = private_dir();
+        let path = dir.path().join("control.sock");
+        let mut server = ControlServer::bind(&path).expect("bind");
+        let mut client = connect(&path);
+        server.poll().expect("accept");
+
+        client
+            .write_all(&b"not json\n".repeat(MAX_LINES_PER_POLL + 1))
+            .expect("write");
+        assert!(server.poll().expect("poll").is_empty());
+        assert!(!server.is_connected());
+        assert_eq!(
+            read_line(&mut client),
+            json!({"event": "error", "schema": "termpdf.control.v1", "message": "too many control messages"})
+        );
     }
 
     #[test]
