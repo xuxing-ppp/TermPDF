@@ -159,6 +159,7 @@ Each release archive contains:
 - the matching packaged `libpdfium`
 - `LICENSE`
 - `README.md`
+- `pdfium-licenses/` (PDFium and third-party license notices)
 
 If you install the files manually into the filesystem, keep `termpdf` and `libpdfium.so` or `libpdfium.dylib` together in the same directory.
 
@@ -371,6 +372,7 @@ Each release archive contains:
 - the matching packaged `libpdfium`
 - `LICENSE`
 - `README.md`
+- `pdfium-licenses/` (PDFium and third-party license notices)
 
 ## Keybindings
 

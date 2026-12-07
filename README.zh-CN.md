@@ -148,6 +148,7 @@ cd termpdf-0.5.1-x86_64-unknown-linux-gnu
 - 匹配的打包版 `libpdfium`
 - `LICENSE`
 - `README.md`
+- `pdfium-licenses/`（PDFium 及第三方许可证声明）
 
 如果你手动把文件安装到系统目录，请把 `termpdf` 和 `libpdfium.so` 或 `libpdfium.dylib` 保持在同一目录。
 
@@ -341,6 +342,7 @@ TERMPDF_PDFIUM_VARIANT=linux-x64-glibc cargo build --release
 - 匹配的打包版 `libpdfium`
 - `LICENSE`
 - `README.md`
+- `pdfium-licenses/`（PDFium 及第三方许可证声明）
 
 ## 快捷键
 

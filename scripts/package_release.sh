@@ -35,4 +35,10 @@ PDFIUM_DIR="$("$(dirname "$0")/fetch_pdfium.sh" "$PDFIUM_VARIANT")"
 
 cp "$PDFIUM_DIR/lib/${PDFIUM_LIB_NAME}" "$STAGE_DIR/${PDFIUM_LIB_NAME}"
 
+# Ship the notices that cover the bundled PDFium build and its third-party code.
+NOTICES_DIR="$STAGE_DIR/pdfium-licenses"
+mkdir -p "$NOTICES_DIR"
+cp "$PDFIUM_DIR/LICENSE" "$NOTICES_DIR/LICENSE"
+cp -R "$PDFIUM_DIR/licenses/." "$NOTICES_DIR/"
+
 tar -czf "${OUTPUT_DIR}/${ARCHIVE_BASENAME}.tar.gz" -C "$OUTPUT_DIR" "$ARCHIVE_BASENAME"

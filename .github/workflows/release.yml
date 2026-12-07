@@ -10,6 +10,11 @@ permissions:
   contents: write
   checks: read
 
+env:
+  # Tags containing "-renorm." are fork releases built from this branch. All
+  # other tags keep the upstream rule and must be on master.
+  FORK_RELEASE_BRANCH: feature/control-socket
+
 jobs:
   verify-ci:
     name: Verify CI gate before release
@@ -18,11 +23,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Verify commit is on master
+      - name: Verify release tag
         run: |
-          git fetch origin master
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
-            echo "error: commit $GITHUB_SHA is not on origin/master; merge into master before tagging a release" >&2
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            echo "error: releases are only published from tags, not '$GITHUB_REF_TYPE $GITHUB_REF_NAME'; select a tag when running workflow_dispatch" >&2
+            exit 1
+          fi
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9] ]]; then
+            echo "error: '$GITHUB_REF_NAME' is not a v* release tag" >&2
+            exit 1
+          fi
+      - name: Verify commit is on the release branch
+        run: |
+          case "$GITHUB_REF_NAME" in
+            v*-renorm.*) release_branch="$FORK_RELEASE_BRANCH" ;;
+            *) release_branch=master ;;
+          esac
+          git fetch origin "$release_branch"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$release_branch"; then
+            echo "error: commit $GITHUB_SHA is not on origin/$release_branch; push it there before tagging a release" >&2
             exit 1
           fi
       - name: Verify ci-pass succeeded for this commit
@@ -49,7 +68,7 @@ jobs:
               print(f"Verified: ci-pass succeeded for {sha}")
               sys.exit(0)
           statuses = [(r.get("status"), r.get("conclusion")) for r in ci_runs]
-          sys.exit(f"error: ci-pass has not succeeded for {sha} (found: {statuses}). Wait for CI to pass on master before tagging.")
+          sys.exit(f"error: ci-pass has not succeeded for {sha} (found: {statuses}). Wait for CI to pass on the release branch before tagging.")
           EOF
 
   build-macos-arm64:
@@ -78,9 +97,11 @@ jobs:
             target/aarch64-apple-darwin/release/termpdf \
             dist
       - name: Upload macOS arm64 artifact
-        uses: softprops/action-gh-release@v2
+        uses: actions/upload-artifact@v4
         with:
-          files: dist/*.tar.gz
+          name: macos-arm64
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
   build-linux:
     needs:
@@ -89,24 +110,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Fork releases (tags containing "-renorm.") ship macOS arm64 and Linux
+        # x86_64 only. The upstream matrix still builds Linux arm64.
         include:
           - target: x86_64-unknown-linux-gnu
             pdfium_variant: linux-x64-glibc
             docker_platform: linux/amd64
             docker_image: quay.io/pypa/manylinux_2_28_x86_64
+            required_for_fork: true
           - target: aarch64-unknown-linux-gnu
             pdfium_variant: linux-arm64-glibc
             docker_platform: linux/arm64
             docker_image: quay.io/pypa/manylinux_2_28_aarch64
+            required_for_fork: false
     steps:
       - uses: actions/checkout@v4
       - name: Make scripts executable
         run: chmod +x scripts/fetch_pdfium.sh scripts/package_release.sh
       - name: Enable QEMU
+        if: matrix.required_for_fork || !contains(github.ref_name, '-renorm.')
         uses: docker/setup-qemu-action@v3
       - name: Fetch Linux PDFium
+        if: matrix.required_for_fork || !contains(github.ref_name, '-renorm.')
         run: scripts/fetch_pdfium.sh "${{ matrix.pdfium_variant }}"
       - name: Build Linux artifact in manylinux_2_28 container
+        if: matrix.required_for_fork || !contains(github.ref_name, '-renorm.')
         run: |
           docker run --rm \
             --platform "${{ matrix.docker_platform }}" \
@@ -122,6 +150,7 @@ jobs:
             "${{ matrix.docker_image }}" \
             bash -euo pipefail -c 'curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal && . /cargo/env && rustup target add "$TARGET_TRIPLE" && cargo build --release --target "$TARGET_TRIPLE"'
       - name: Verify Linux glibc compatibility
+        if: matrix.required_for_fork || !contains(github.ref_name, '-renorm.')
         run: |
           python3 - "target/${{ matrix.target }}/release/termpdf" <<'EOF'
           import re, subprocess, sys
@@ -135,6 +164,7 @@ jobs:
               sys.exit(f"error: {binary} requires GLIBC > 2.28")
           EOF
       - name: Package Linux artifact
+        if: matrix.required_for_fork || !contains(github.ref_name, '-renorm.')
         run: |
           TERMPDF_RELEASE_VERSION="${GITHUB_REF_NAME#v}" scripts/package_release.sh \
             "${{ matrix.target }}" \
@@ -142,6 +172,53 @@ jobs:
             "target/${{ matrix.target }}/release/termpdf" \
             dist
       - name: Upload Linux artifact
+        if: matrix.required_for_fork || !contains(github.ref_name, '-renorm.')
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs:
+      - build-macos-arm64
+      - build-linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Require both platform artifacts
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu; do
+            archive="dist/termpdf-${version}-${target}.tar.gz"
+            if [[ ! -f "$archive" ]]; then
+              echo "error: required artifact missing: $archive" >&2
+              exit 1
+            fi
+          done
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.tar.gz
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          prerelease: ${{ contains(github.ref_name, '-renorm.') }}
+          name: ${{ contains(github.ref_name, '-renorm.') && format('{0} (RenormTerm fork)', github.ref_name) || github.ref_name }}
+          body: |
+            ${{ contains(github.ref_name, '-renorm.') && '**Unofficial RenormTerm fork build. Not an official upstream TermPDF release.**' || format('TermPDF {0}', github.ref_name) }}
+
+            - Repository: ${{ github.repository }}
+            - Commit: ${{ github.sha }}
+            - Upstream project: <https://github.com/NiJingzhe/TermPDF>
+
+            Download `SHA256SUMS` and verify the archives with `sha256sum -c SHA256SUMS`.

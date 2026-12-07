@@ -5,6 +5,7 @@ on:
     branches:
       - dev
       - master
+      - feature/control-socket
   pull_request:
     branches:
       - master
