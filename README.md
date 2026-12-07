@@ -11,6 +11,7 @@ It focuses on reader-oriented navigation for kitty-compatible terminals, with im
 ### Unreleased
 
 - Added an optional Unix control socket for generic external navigation and cursor/click events.
+- Added an independent `highlight` command and shared per-request indicator color, opacity, duration, and fixed or cell-height-adaptive sizing.
 - Normalized rotated pages and nonzero page-box origins so extracted text, links, images, overlays, and control coordinates match the rendered page.
 - Added a screen-relative soft destination circle and 40% anchor / 6% dead-zone defaults for external navigation, with optional per-request anchor, dead-zone, feedback-duration, indicator-size, indicator-opacity, and cursor-snapping settings.
 - Declined external navigation while an incompatible TermPDF interaction is active instead of clearing search, command, follow, visual, or presentation state.
@@ -245,11 +246,12 @@ termpdf path/to/file.pdf --watch --control-socket /tmp/termpdf.sock
 ```
 
 The protocol is newline-delimited JSON and is editor-independent. It exposes
-the loaded document generation, viewport state, external `goto` requests, and
-mouse-click and native-cursor events. Navigation defaults can be adjusted per
-request for anchor, dead zone, feedback duration, and indicator size, and
-feedback can be disabled. The socket is disabled by default, uses a private
-parent directory, sets mode `0600`, and never opens a network port. See
+the loaded document generation, viewport state, external `goto` and
+non-navigating `highlight` requests, and mouse-click and native-cursor events.
+Visual feedback defaults can be adjusted per request for color, opacity,
+duration, and fixed or adaptive indicator size, and feedback can be disabled.
+The socket is disabled by default, uses a private parent directory, sets mode
+`0600`, and never opens a network port. See
 [docs/control-socket.md](docs/control-socket.md) for the protocol, optional
 settings, coordinate conventions, reload semantics, use cases, and security
 limits.
