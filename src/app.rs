@@ -623,6 +623,7 @@ pub fn run(
                         "page_count": app.document().page_count(),
                     }));
                 }
+                invalidate_kitty_images = true;
                 needs_tui_redraw = true;
                 continue;
             }
