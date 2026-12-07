@@ -3,9 +3,13 @@ mod common;
 use std::fs;
 use std::path::PathBuf;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
-use termpdf::app::{App, Mode, NavigationError, NavigationOptions};
+use termpdf::app::{
+    App, IndicatorSize, Mode, NavigationError, NavigationOptions, VisualFeedbackOptions,
+};
 use termpdf::document::{
     Document, Glyph, LinkTarget, Page, PageLink, PdfImage, PdfLine, PdfMatrix, PdfRect,
 };
@@ -1236,6 +1240,7 @@ fn current_view_anchor(app: &App) -> ViewAnchor {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -1524,7 +1529,10 @@ fn document_replacement_invalidates_the_external_indicator() {
 fn external_navigation_can_disable_visual_feedback() {
     let mut app = App::new(tall_document());
     let options = NavigationOptions {
-        feedback: std::time::Duration::ZERO,
+        visual: VisualFeedbackOptions {
+            feedback: std::time::Duration::ZERO,
+            ..VisualFeedbackOptions::default()
+        },
         ..NavigationOptions::default()
     };
     let result = app
@@ -1580,4 +1588,241 @@ fn external_navigation_marks_glyph_free_pages_at_the_requested_point() {
     assert_eq!(page, 0);
     assert!(bounds.x < 120.0 && bounds.x + bounds.width > 120.0);
     assert!(bounds.y < 300.0 && bounds.y + bounds.height > 300.0);
+}
+
+fn test_viewport(cell_height: u16, known: bool) -> ViewportPixels {
+    ViewportPixels {
+        area: Rect::new(0, 0, 100, 20),
+        cell: CellPixels {
+            width: 8,
+            height: cell_height,
+        },
+        cell_pixels_known: known,
+        width: 800,
+        height: 20 * u32::from(cell_height),
+    }
+}
+
+fn indicator_screen_diameter(
+    app: &App,
+    viewport: ViewportPixels,
+    page_index: usize,
+    bounds: PdfRect,
+) -> f32 {
+    let layout = build_document_layout(app.document(), viewport, app.zoom_factor());
+    let page_layout = layout.pages[page_index];
+    let scale_x =
+        app.document().pages[page_index].bbox.width / page_layout.bitmap_width.max(1) as f32;
+    bounds.width / scale_x
+}
+
+#[test]
+fn external_highlight_keeps_the_exact_point_and_never_navigates() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
+    let offset = app.viewport_offset();
+    let cursor = app.text_cursor();
+    let zoom = app.zoom_percent();
+
+    let result = app
+        .highlight_page_point_with_options(0, 17.0, 213.0, VisualFeedbackOptions::default())
+        .expect("highlight");
+
+    assert_eq!(result.page_index, 0);
+    assert!((result.x - 17.0).abs() < 0.01, "{result:?}");
+    assert!((result.y - 213.0).abs() < 0.01, "{result:?}");
+    assert_eq!(app.viewport_offset(), offset);
+    assert_eq!(app.text_cursor(), cursor);
+    assert_eq!(app.zoom_percent(), zoom);
+    assert_eq!(app.mode(), Mode::Normal);
+    assert!(app.selection_ranges().is_empty());
+    assert!(app.take_external_click().is_none());
+    assert!(app.take_external_cursor().is_none());
+
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    let center_x = bounds.x + bounds.width / 2.0;
+    let center_y = bounds.y + bounds.height / 2.0;
+    assert!((center_x - 17.0).abs() < 0.01, "{bounds:?}");
+    assert!((center_y - 213.0).abs() < 0.01, "{bounds:?}");
+}
+
+#[test]
+fn external_highlight_does_not_scroll_to_an_invisible_point() {
+    let mut app = App::new(tall_document());
+    let offset = app.viewport_offset();
+
+    let result = app
+        .highlight_page_point_with_options(1, 100.0, 200.0, VisualFeedbackOptions::default())
+        .expect("highlight");
+
+    assert_eq!(result.page_index, 1);
+    assert_eq!(app.viewport_offset(), offset);
+    let (page, _) = app.external_indicator_bounds().expect("indicator");
+    assert_eq!(page, 1);
+}
+
+#[test]
+fn external_highlight_replaces_and_expires_like_goto_feedback() {
+    let mut app = App::new(tall_document());
+    app.highlight_page_point_with_options(0, 15.0, 200.0, VisualFeedbackOptions::default())
+        .expect("first highlight");
+    let (_, first) = app.external_indicator_bounds().expect("indicator");
+
+    app.highlight_page_point_with_options(0, 15.0, 20.0, VisualFeedbackOptions::default())
+        .expect("second highlight");
+    let (_, second) = app.external_indicator_bounds().expect("replacement");
+    assert!(second.y < first.y);
+
+    let short = VisualFeedbackOptions {
+        feedback: std::time::Duration::from_millis(20),
+        ..VisualFeedbackOptions::default()
+    };
+    app.highlight_page_point_with_options(0, 15.0, 200.0, short)
+        .expect("short highlight");
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(app.clear_expired_external_indicator());
+    assert!(app.external_indicator_bounds().is_none());
+}
+
+#[test]
+fn external_highlight_is_cleared_when_the_document_is_replaced() {
+    let mut app = App::new(tall_document());
+    app.highlight_page_point_with_options(0, 15.0, 200.0, VisualFeedbackOptions::default())
+        .expect("highlight");
+    assert!(app.external_indicator_bounds().is_some());
+
+    app.replace_document_preserving_view_position(tall_document());
+    assert!(app.external_indicator_bounds().is_none());
+    assert!(!app.clear_expired_external_indicator());
+}
+
+#[test]
+fn fixed_numeric_indicator_size_overrides_the_default() {
+    let mut app = App::new(tall_document());
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Fixed(24)),
+        ..VisualFeedbackOptions::default()
+    };
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    assert!((bounds.width - 24.0).abs() < 0.01, "{bounds:?}");
+    assert!((bounds.height - 24.0).abs() < 0.01, "{bounds:?}");
+}
+
+#[test]
+fn adaptive_indicator_size_tracks_cell_geometry_while_active() {
+    let mut app = App::new(tall_document());
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Adaptive {
+            scale: 3.0,
+            min: 24,
+            max: 64,
+        }),
+        ..VisualFeedbackOptions::default()
+    };
+
+    app.update_viewport(test_viewport(10, true));
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    let before = indicator_screen_diameter(&app, test_viewport(10, true), 0, bounds);
+    assert!((before - 30.0).abs() < 0.01, "{before}");
+
+    // Rebuilding the active indicator uses the new cell geometry even though
+    // the request itself is not repeated.
+    app.update_viewport(test_viewport(20, true));
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    let after = indicator_screen_diameter(&app, test_viewport(20, true), 0, bounds);
+    assert!((after - 60.0).abs() < 0.01, "{after}");
+}
+
+#[test]
+fn adaptive_indicator_size_clamps_and_falls_back_without_geometry() {
+    let mut app = App::new(tall_document());
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Adaptive {
+            scale: 3.0,
+            min: 24,
+            max: 64,
+        }),
+        ..VisualFeedbackOptions::default()
+    };
+
+    // No viewport has been installed, so cell geometry is unknown.
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    assert!((bounds.width - 44.0).abs() < 0.01, "{bounds:?}");
+
+    app.update_viewport(test_viewport(30, true));
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    let diameter = indicator_screen_diameter(&app, test_viewport(30, true), 0, bounds);
+    assert!((diameter - 64.0).abs() < 0.01, "{diameter}");
+}
+
+#[test]
+fn adaptive_indicator_size_is_independent_of_pdf_zoom() {
+    let mut app = App::new(tall_document());
+    let viewport = test_viewport(20, true);
+    app.update_viewport(viewport);
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Adaptive {
+            scale: 2.2,
+            min: 24,
+            max: 64,
+        }),
+        ..VisualFeedbackOptions::default()
+    };
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+    let (_, before) = app.external_indicator_bounds().expect("indicator");
+    let before = indicator_screen_diameter(&app, viewport, 0, before);
+    assert!((before - 44.0).abs() < 0.01, "{before}");
+
+    app.handle_key(KeyEvent::from(KeyCode::Char('=')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('=')));
+    let (_, after) = app.external_indicator_bounds().expect("indicator");
+    let after = indicator_screen_diameter(&app, viewport, 0, after);
+    assert!((after - 44.0).abs() < 0.01, "{after}");
+}
+
+#[test]
+fn zero_cell_height_falls_back_to_the_default_diameter() {
+    let mut app = App::new(tall_document());
+    let mut viewport = test_viewport(10, true);
+    viewport.cell.height = 0;
+    viewport.height = 400;
+    app.update_viewport(viewport);
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Adaptive {
+            scale: 3.0,
+            min: 24,
+            max: 64,
+        }),
+        ..VisualFeedbackOptions::default()
+    };
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    assert!((bounds.width - 44.0).abs() < 0.01, "{bounds:?}");
+}
+
+#[test]
+fn mouse_click_events_still_report_page_coordinates_without_highlighting() {
+    let mut app = App::new(tall_document());
+    let click_event = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 50,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(click_event);
+
+    let click = app.take_external_click().expect("click event");
+    assert_eq!(click.page_index, 0);
+    assert!(click.x >= 0.0 && click.x <= 200.0, "{click:?}");
+    assert!(click.y >= 0.0 && click.y <= 400.0, "{click:?}");
+    assert!(app.external_indicator_bounds().is_none());
 }

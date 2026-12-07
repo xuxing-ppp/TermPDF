@@ -15,7 +15,11 @@ pub const SEARCH_HIGHLIGHT_RGBA: [u8; 4] = [255, 235, 59, 96];
 pub const ACTIVE_SEARCH_HIGHLIGHT_RGBA: [u8; 4] = [255, 193, 7, 160];
 pub const SELECTION_HIGHLIGHT_RGBA: [u8; 4] = [3, 169, 244, 120];
 pub const CURSOR_HIGHLIGHT_RGBA: [u8; 4] = SELECTION_HIGHLIGHT_RGBA;
-pub const DESTINATION_INDICATOR_RGBA: [u8; 4] = CURSOR_HIGHLIGHT_RGBA;
+pub const DESTINATION_INDICATOR_RGB: [u8; 3] = [
+    SELECTION_HIGHLIGHT_RGBA[0],
+    SELECTION_HIGHLIGHT_RGBA[1],
+    SELECTION_HIGHLIGHT_RGBA[2],
+];
 pub const FOLLOW_TAG_BG_RGBA: [u8; 4] = [255, 235, 59, 255];
 pub const FOLLOW_TAG_FG_RGBA: [u8; 4] = [0, 0, 0, 255];
 const FOLLOW_TAG_FONT_SCALE: u32 = 2;
@@ -35,6 +39,7 @@ pub struct CellPixels {
 pub struct ViewportPixels {
     pub area: Rect,
     pub cell: CellPixels,
+    pub cell_pixels_known: bool,
     pub width: u32,
     pub height: u32,
 }
@@ -49,6 +54,7 @@ pub struct ViewportOffset {
 pub struct DestinationIndicator {
     pub bounds: PdfRect,
     pub opacity: f32,
+    pub color: [u8; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,6 +434,7 @@ pub fn compose_visible_page_frame_with_offsets_and_indicator(
             page_bbox,
             indicator.bounds,
             indicator.opacity,
+            indicator.color,
         );
     }
 
@@ -640,11 +647,13 @@ pub fn cell_pixels_known(window: &WindowSize) -> bool {
 }
 
 pub fn viewport_pixels(area: Rect, window: WindowSize) -> ViewportPixels {
+    let cell_pixels_known = cell_pixels_known(&window);
     let cell = estimate_cell_pixels(window);
 
     ViewportPixels {
         area,
         cell,
+        cell_pixels_known,
         width: u32::from(area.width) * u32::from(cell.width),
         height: u32::from(area.height) * u32::from(cell.height),
     }
@@ -980,6 +989,7 @@ fn blend_destination_circle(
     page_bbox: PdfRect,
     bounds: PdfRect,
     opacity: f32,
+    color: [u8; 3],
 ) {
     let Some((left, top, right, bottom)) = project_pdf_rect_edges(
         source.bitmap_width,
@@ -1007,7 +1017,7 @@ fn blend_destination_circle(
             frame_offset_y as i32 + visible_height as i32,
         ],
         opacity,
-        DESTINATION_INDICATOR_RGBA,
+        color,
     );
 }
 
@@ -1021,7 +1031,7 @@ fn draw_soft_circle(
     bottom: i32,
     clip: [i32; 4],
     opacity: f32,
-    color: [u8; 4],
+    color: [u8; 3],
 ) {
     if right <= left || bottom <= top || stride_width == 0 {
         return;
@@ -1514,7 +1524,7 @@ pub fn compose_page_overlay_frame_with_indicator(
             bottom - min_y as i32,
             [0, 0, width as i32, height as i32],
             indicator.opacity,
-            DESTINATION_INDICATOR_RGBA,
+            indicator.color,
         );
     }
 
