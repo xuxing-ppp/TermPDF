@@ -30,12 +30,12 @@ use crate::pdf::{PdfBackend, PdfSession};
 use crate::platform::{kitty_transport, likely_supports_kitty_graphics};
 use crate::reference::DocumentRef;
 use crate::render::{
-    CellPixels, DocumentLayout, DocumentLayoutPage, FollowTag, FrameOffsets, PageBitmapKey,
-    PageOverlayFrame, PageRenderPlan, ViewportOffset, ViewportPixels, build_document_layout,
-    build_page_render_plan, build_visible_page_plans, cell_pixels_known,
-    compose_page_overlay_frame, compose_visible_page_frame,
-    compose_visible_page_frame_with_offsets, current_page_for_scroll, follow_tag_badge_size,
-    viewport_pixels,
+    CellPixels, DestinationIndicator, DocumentLayout, DocumentLayoutPage, FollowTag, FrameOffsets,
+    PageBitmapKey, PageOverlayFrame, PageRenderPlan, ViewportOffset, ViewportPixels,
+    build_document_layout, build_page_render_plan, build_visible_page_plans, cell_pixels_known,
+    compose_page_overlay_frame_with_indicator, compose_visible_page_frame,
+    compose_visible_page_frame_with_offsets_and_indicator, current_page_for_scroll,
+    follow_tag_badge_size, viewport_pixels,
 };
 use crate::search::{DocumentIndex, SearchMatch};
 use crate::ui::{render, viewport_area};
@@ -49,10 +49,12 @@ const DEFAULT_CELL: CellPixels = CellPixels {
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CONTROL_SCHEMA: &str = "termpdf.control.v1";
-const EXTERNAL_ANCHOR_FRACTION: f32 = 0.35;
-const EXTERNAL_DEAD_ZONE_FRACTION: f32 = 0.07;
-const EXTERNAL_HIGHLIGHT_DURATION: Duration = Duration::from_secs(1);
-const EXTERNAL_HIGHLIGHT_MARGIN_PT: f32 = 3.0;
+const EXTERNAL_ANCHOR_FRACTION: f32 = 0.40;
+const EXTERNAL_DEAD_ZONE_FRACTION: f32 = 0.06;
+const EXTERNAL_FEEDBACK_DURATION: Duration = Duration::from_secs(1);
+const EXTERNAL_FEEDBACK_MAX_MS: u64 = 10_000;
+const EXTERNAL_INDICATOR_MIN_PX: u32 = 8;
+const EXTERNAL_INDICATOR_MAX_PX: u32 = 64;
 const MOUSE_SCROLL_ROWS: u32 = 3;
 const MOUSE_SCROLL_COLUMNS: u32 = 6;
 const MOUSE_ZOOM_STEP_PERCENT: i16 = 10;
@@ -175,6 +177,24 @@ pub enum Mode {
     Presentation,
 }
 
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Command => "command",
+            Self::Outline => "outline",
+            Self::Search => "search",
+            Self::Follow => "follow",
+            Self::SetMark => "set-mark",
+            Self::JumpMark => "jump-mark",
+            Self::Visual => "visual",
+            Self::VisualLine => "visual-line",
+            Self::VisualBlock => "visual-block",
+            Self::Presentation => "presentation",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TextCursor {
     pub page: usize,
@@ -227,21 +247,112 @@ pub struct PagePoint {
     pub page_height: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavigationOptions {
+    pub anchor: f32,
+    pub dead_zone: f32,
+    pub feedback: Duration,
+    pub indicator_px: Option<u32>,
+}
+
+impl Default for NavigationOptions {
+    fn default() -> Self {
+        Self {
+            anchor: EXTERNAL_ANCHOR_FRACTION,
+            dead_zone: EXTERNAL_DEAD_ZONE_FRACTION,
+            feedback: EXTERNAL_FEEDBACK_DURATION,
+            indicator_px: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavigationResult {
+    pub page_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub text_cursor: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationError {
+    InvalidPage,
+    Unavailable(&'static str),
+}
+
 #[derive(Clone, Copy, Debug)]
-struct ExternalHighlight {
+struct ExternalIndicator {
     page_index: usize,
-    bounds: PdfRect,
-    cursor: TextCursor,
+    x: f32,
+    y: f32,
+    size_px: u32,
     until: Instant,
 }
 
-fn expand_highlight(bounds: PdfRect) -> PdfRect {
-    PdfRect::new(
-        bounds.x - EXTERNAL_HIGHLIGHT_MARGIN_PT,
-        bounds.y - EXTERNAL_HIGHLIGHT_MARGIN_PT,
-        bounds.width + EXTERNAL_HIGHLIGHT_MARGIN_PT * 2.0,
-        bounds.height + EXTERNAL_HIGHLIGHT_MARGIN_PT * 2.0,
-    )
+impl ExternalIndicator {
+    fn render(
+        self,
+        page_bbox: PdfRect,
+        bitmap_width: u32,
+        bitmap_height: u32,
+    ) -> Option<DestinationIndicator> {
+        if bitmap_width == 0 || bitmap_height == 0 {
+            return None;
+        }
+        let scale_x = page_bbox.width.max(1.0) / bitmap_width as f32;
+        let scale_y = page_bbox.height.max(1.0) / bitmap_height as f32;
+        let outer = self
+            .size_px
+            .clamp(EXTERNAL_INDICATOR_MIN_PX, EXTERNAL_INDICATOR_MAX_PX) as f32;
+        let border = 2.0_f32.min(outer / 2.0);
+        let halo = outer + 6.0;
+        let outer_half_x = outer * scale_x / 2.0;
+        let outer_half_y = outer * scale_y / 2.0;
+        let inner_half_x = ((outer - border * 2.0) * scale_x / 2.0).max(0.0);
+        let inner_half_y = ((outer - border * 2.0) * scale_y / 2.0).max(0.0);
+        let halo_rect = PdfRect::new(
+            self.x - halo * scale_x / 2.0,
+            self.y - halo * scale_y / 2.0,
+            halo * scale_x,
+            halo * scale_y,
+        );
+        let top = PdfRect::new(
+            self.x - outer_half_x,
+            self.y + inner_half_y,
+            outer * scale_x,
+            (outer_half_y - inner_half_y).max(0.0),
+        );
+        let bottom = PdfRect::new(
+            self.x - outer_half_x,
+            self.y - outer_half_y,
+            outer * scale_x,
+            (outer_half_y - inner_half_y).max(0.0),
+        );
+        let left = PdfRect::new(
+            self.x - outer_half_x,
+            self.y - inner_half_y,
+            (outer_half_x - inner_half_x).max(0.0),
+            inner_half_y * 2.0,
+        );
+        let right = PdfRect::new(
+            self.x + inner_half_x,
+            self.y - inner_half_y,
+            (outer_half_x - inner_half_x).max(0.0),
+            inner_half_y * 2.0,
+        );
+        Some(DestinationIndicator {
+            halo: halo_rect,
+            border: [top, bottom, left, right],
+        })
+    }
+}
+
+fn default_indicator_px(cell: crate::render::CellPixels) -> u32 {
+    let cell_width = u32::from(cell.width.max(1));
+    let cell_height = u32::from(cell.height.max(1));
+    (cell_width * 2)
+        .min(cell_height)
+        .clamp(EXTERNAL_INDICATOR_MIN_PX, EXTERNAL_INDICATOR_MAX_PX)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,7 +418,7 @@ pub struct App {
     source_sha256: String,
     pending_external_click: Option<PagePoint>,
     pending_external_cursor: Option<PagePoint>,
-    external_highlight: Option<ExternalHighlight>,
+    external_indicator: Option<ExternalIndicator>,
     doc_generation: u64,
     layout_cache: RefCell<Option<CachedDocumentLayout>>,
     index: DocumentIndex,
@@ -497,7 +608,7 @@ pub fn run(
                 }
             }
 
-            if app.clear_expired_external_highlight() {
+            if app.clear_expired_external_indicator() {
                 needs_tui_redraw = true;
             }
 
@@ -694,6 +805,10 @@ fn handle_control_command(app: &mut App, control: &mut ControlServer, command: &
                 control_error(control, "goto requires an integer page_index");
                 return false;
             };
+            let Ok(page_index) = usize::try_from(page_index) else {
+                control_error(control, "page_index is out of range");
+                return false;
+            };
             let (Some(x), Some(y)) = (
                 command.get("x").and_then(Value::as_f64),
                 command.get("y").and_then(Value::as_f64),
@@ -701,11 +816,19 @@ fn handle_control_command(app: &mut App, control: &mut ControlServer, command: &
                 control_error(control, "goto requires numeric x and y");
                 return false;
             };
+            let (x, y) = (x as f32, y as f32);
             if !x.is_finite() || !y.is_finite() {
                 control_error(control, "goto coordinates must be finite");
                 return false;
             }
-            if let Some(expected) = command.get("expected_generation").and_then(Value::as_str)
+            let expected = match optional_string(command, "expected_generation") {
+                Ok(value) => value,
+                Err(message) => {
+                    control_error(control, message);
+                    return false;
+                }
+            };
+            if let Some(expected) = expected
                 && expected != app.source_sha256()
             {
                 control.send(&json!({
@@ -715,18 +838,37 @@ fn handle_control_command(app: &mut App, control: &mut ControlServer, command: &
                 }));
                 return false;
             }
+            let options = match parse_navigation_options(command) {
+                Ok(options) => options,
+                Err(message) => {
+                    control_error(control, message);
+                    return false;
+                }
+            };
 
-            let page_index = page_index as usize;
-            if !app.navigate_to_page_point(page_index, x as f32, y as f32) {
-                control_error(control, format!("invalid page index: {page_index}"));
-                return false;
-            }
+            let result = match app.navigate_to_page_point_with_options(page_index, x, y, options) {
+                Ok(result) => result,
+                Err(NavigationError::InvalidPage) => {
+                    control_error(control, format!("invalid page index: {page_index}"));
+                    return false;
+                }
+                Err(NavigationError::Unavailable(mode)) => {
+                    control_error(
+                        control,
+                        format!("navigation is unavailable while TermPDF is in {mode} mode"),
+                    );
+                    return false;
+                }
+            };
             control.send(&json!({
                 "event": "goto",
                 "schema": CONTROL_SCHEMA,
                 "ok": true,
                 "generation": app.source_sha256(),
-                "page_index": page_index,
+                "page_index": result.page_index,
+                "x": result.x,
+                "y": result.y,
+                "text_cursor": result.text_cursor,
             }));
             true
         }
@@ -739,6 +881,65 @@ fn handle_control_command(app: &mut App, control: &mut ControlServer, command: &
             false
         }
     }
+}
+
+fn optional_string<'a>(command: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    match command.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(format!("{name} must be a string")),
+    }
+}
+
+fn parse_navigation_options(command: &Value) -> Result<NavigationOptions, String> {
+    let mut options = NavigationOptions::default();
+
+    if let Some(value) = command.get("anchor").filter(|value| !value.is_null()) {
+        let value = value
+            .as_f64()
+            .ok_or_else(|| "anchor must be a number".to_string())?;
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err("anchor must be between 0 and 1".to_string());
+        }
+        options.anchor = value as f32;
+    }
+
+    if let Some(value) = command.get("dead_zone").filter(|value| !value.is_null()) {
+        let value = value
+            .as_f64()
+            .ok_or_else(|| "dead_zone must be a number".to_string())?;
+        if !value.is_finite() || !(0.0..=0.5).contains(&value) {
+            return Err("dead_zone must be between 0 and 0.5".to_string());
+        }
+        options.dead_zone = value as f32;
+    }
+
+    if let Some(value) = command.get("feedback_ms").filter(|value| !value.is_null()) {
+        let value = value
+            .as_u64()
+            .ok_or_else(|| "feedback_ms must be a non-negative integer".to_string())?;
+        if value > EXTERNAL_FEEDBACK_MAX_MS {
+            return Err(format!(
+                "feedback_ms must be at most {EXTERNAL_FEEDBACK_MAX_MS}"
+            ));
+        }
+        options.feedback = Duration::from_millis(value);
+    }
+
+    if let Some(value) = command.get("indicator_px").filter(|value| !value.is_null()) {
+        let value = value
+            .as_u64()
+            .ok_or_else(|| "indicator_px must be an integer".to_string())?;
+        let value = u32::try_from(value).map_err(|_| "indicator_px is out of range".to_string())?;
+        if !(EXTERNAL_INDICATOR_MIN_PX..=EXTERNAL_INDICATOR_MAX_PX).contains(&value) {
+            return Err(format!(
+                "indicator_px must be between {EXTERNAL_INDICATOR_MIN_PX} and {EXTERNAL_INDICATOR_MAX_PX}"
+            ));
+        }
+        options.indicator_px = Some(value);
+    }
+
+    Ok(options)
 }
 
 fn maybe_reload_document(
@@ -1044,17 +1245,19 @@ fn build_overlay_for_page(
     let follow_tags = app.follow_tags_for_page(page_index);
     let selection_highlights = app.selection_bounds_for_page(page_index);
     let cursor_highlight = app.cursor_bounds_for_page(page_index);
+    let indicator = app.destination_indicator_for_page(page_index, bitmap_width, bitmap_height);
 
     if passive_highlights.is_empty()
         && active_highlight.is_none()
         && follow_tags.is_empty()
         && selection_highlights.is_empty()
         && cursor_highlight.is_none()
+        && indicator.is_none()
     {
         return None;
     }
 
-    compose_page_overlay_frame(
+    compose_page_overlay_frame_with_indicator(
         page_index,
         bitmap_width,
         bitmap_height,
@@ -1072,6 +1275,7 @@ fn build_overlay_for_page(
         active_highlight,
         &selection_highlights,
         cursor_highlight,
+        indicator,
         &follow_tags,
     )
 }
@@ -1160,8 +1364,13 @@ fn build_document_frames(
         let follow_tags = app.follow_tags_for_page(plan.page_index);
         let selection_highlights = app.selection_bounds_for_page(plan.page_index);
         let cursor_highlight = app.cursor_bounds_for_page(plan.page_index);
+        let indicator = app.destination_indicator_for_page(
+            plan.page_index,
+            plan.bitmap_width,
+            plan.bitmap_height,
+        );
 
-        frames.push(compose_visible_page_frame_with_offsets(
+        frames.push(compose_visible_page_frame_with_offsets_and_indicator(
             rendered,
             page_bbox,
             viewport.cell,
@@ -1170,6 +1379,7 @@ fn build_document_frames(
             active_highlight,
             &selection_highlights,
             cursor_highlight,
+            indicator,
             &follow_tags,
             Some(FrameOffsets {
                 x: u32::from(plan.frame_offset_x),
@@ -1291,7 +1501,7 @@ impl App {
             source_sha256: generation,
             pending_external_click: None,
             pending_external_cursor: None,
-            external_highlight: None,
+            external_indicator: None,
             doc_generation: 0,
             layout_cache: RefCell::new(None),
             index,
@@ -1398,7 +1608,7 @@ impl App {
             });
 
         self.document = document;
-        self.external_highlight = None;
+        self.external_indicator = None;
         if let Some(generation) = new_generation {
             self.source_sha256 = generation;
         }
@@ -1621,16 +1831,47 @@ impl App {
         self.pending_external_cursor.take()
     }
 
-    pub fn clear_expired_external_highlight(&mut self) -> bool {
+    pub fn clear_expired_external_indicator(&mut self) -> bool {
         if self
-            .external_highlight
-            .is_some_and(|highlight| Instant::now() >= highlight.until)
+            .external_indicator
+            .is_some_and(|indicator| Instant::now() >= indicator.until)
         {
-            self.external_highlight = None;
+            self.external_indicator = None;
             self.bump_render_nonce();
             return true;
         }
         false
+    }
+
+    pub fn external_indicator_bounds(&self) -> Option<(usize, PdfRect)> {
+        let indicator = self.external_indicator?;
+        if Instant::now() >= indicator.until {
+            return None;
+        }
+        let viewport = self.viewport();
+        let layout = self.document_layout_for(viewport);
+        let page_layout = layout.pages.get(indicator.page_index)?;
+        let page = self.document.pages.get(indicator.page_index)?;
+        let render = indicator.render(
+            page.bbox,
+            page_layout.bitmap_width,
+            page_layout.bitmap_height,
+        )?;
+        Some((indicator.page_index, render.halo))
+    }
+
+    fn destination_indicator_for_page(
+        &self,
+        page_index: usize,
+        bitmap_width: u32,
+        bitmap_height: u32,
+    ) -> Option<DestinationIndicator> {
+        let indicator = self.external_indicator?;
+        if indicator.page_index != page_index || Instant::now() >= indicator.until {
+            return None;
+        }
+        let page = self.document.pages.get(page_index)?;
+        indicator.render(page.bbox, bitmap_width, bitmap_height)
     }
 
     fn current_cursor_point(&self) -> Option<PagePoint> {
@@ -1707,6 +1948,11 @@ impl App {
         x: f32,
         y: f32,
     ) -> Option<PdfRect> {
+        self.text_cursor = None;
+        self.focused_ref = None;
+        self.focused_image = None;
+        self.pending_image_copy = None;
+
         let page = self.document.pages.get(page_index)?;
         let mut best: Option<(usize, usize, PdfRect, f32)> = None;
         for (line_index, line) in page.lines.iter().enumerate() {
@@ -1725,66 +1971,102 @@ impl App {
             line,
             glyph,
         });
-        self.focused_ref = None;
-        self.focused_image = None;
-        self.pending_image_copy = None;
         Some(bounds)
     }
 
     /// Navigate to a PDF page point (bottom-left origin) without using text refs.
     pub fn navigate_to_page_point(&mut self, page_index: usize, x: f32, y: f32) -> bool {
-        let Some(page) = self.document.pages.get(page_index) else {
-            return false;
-        };
-        let width = page.bbox.width.max(1.0);
-        let height = page.bbox.height.max(1.0);
-        let x = x.clamp(page.bbox.x, page.bbox.x + width);
-        let y = y.clamp(page.bbox.y, page.bbox.y + height);
+        self.navigate_to_page_point_with_options(page_index, x, y, NavigationOptions::default())
+            .is_ok()
+    }
 
-        self.mode = Mode::Normal;
-        self.presentation_page = None;
-        self.command_input.clear();
-        self.search_input.clear();
-        self.follow_input.clear();
-        self.follow_hints.clear();
-        self.visual_anchor = None;
+    pub fn navigate_to_page_point_with_options(
+        &mut self,
+        page_index: usize,
+        x: f32,
+        y: f32,
+        options: NavigationOptions,
+    ) -> Result<NavigationResult, NavigationError> {
+        if self.mode != Mode::Normal {
+            return Err(NavigationError::Unavailable(self.mode.name()));
+        }
+        let Some(page_bbox) = self.document.pages.get(page_index).map(|page| page.bbox) else {
+            return Err(NavigationError::InvalidPage);
+        };
+        let width = page_bbox.width.max(1.0);
+        let height = page_bbox.height.max(1.0);
+        let x = x.clamp(page_bbox.x, page_bbox.x + width);
+        let y = y.clamp(page_bbox.y, page_bbox.y + height);
 
         let viewport = self.viewport();
         let layout = self.document_layout_for(viewport);
         let Some(page_layout) = layout.pages.get(page_index).copied() else {
-            return false;
+            return Err(NavigationError::InvalidPage);
         };
+
+        let old_cursor = self.text_cursor;
+        let old_indicator = self.external_indicator.map(|indicator| {
+            (
+                indicator.page_index,
+                indicator.x,
+                indicator.y,
+                indicator.size_px,
+            )
+        });
+        let glyph = self.set_text_cursor_at_page_point(page_index, x, y);
+        let (center_x, center_y, text_cursor) = match glyph {
+            Some(bounds) => (
+                bounds.x + bounds.width / 2.0,
+                bounds.y + bounds.height / 2.0,
+                true,
+            ),
+            None => (x, y, false),
+        };
+        self.external_indicator = if options.feedback.is_zero() {
+            None
+        } else {
+            Some(ExternalIndicator {
+                page_index,
+                x: center_x,
+                y: center_y,
+                size_px: options
+                    .indicator_px
+                    .unwrap_or_else(|| default_indicator_px(viewport.cell))
+                    .clamp(EXTERNAL_INDICATOR_MIN_PX, EXTERNAL_INDICATOR_MAX_PX),
+                until: Instant::now() + options.feedback,
+            })
+        };
+
         let page_left = page_left_px(viewport.width, page_layout.bitmap_width);
         let target_x = page_left.saturating_add(
-            (((x - page.bbox.x) / width) * page_layout.bitmap_width as f32)
+            (((center_x - page_bbox.x) / width) * page_layout.bitmap_width as f32)
                 .round()
                 .clamp(0.0, page_layout.bitmap_width as f32) as u32,
         );
         let target_y = page_layout.doc_y.saturating_add(
-            (((page.bbox.height - (y - page.bbox.y)) / height) * page_layout.bitmap_height as f32)
+            (((page_bbox.height - (center_y - page_bbox.y)) / height)
+                * page_layout.bitmap_height as f32)
                 .round()
                 .clamp(0.0, page_layout.bitmap_height as f32) as u32,
         );
-        let old_cursor = self.text_cursor;
-        let highlight = self.set_text_cursor_at_page_point(page_index, x, y);
-        if let Some(bounds) = highlight {
-            let cursor = self.text_cursor.expect("text cursor was just set");
-            self.external_highlight = Some(ExternalHighlight {
-                page_index,
-                bounds,
-                cursor,
-                until: Instant::now() + EXTERNAL_HIGHLIGHT_DURATION,
-            });
-        }
 
+        let anchor_fraction = if options.anchor.is_finite() {
+            options.anchor.clamp(0.0, 1.0)
+        } else {
+            EXTERNAL_ANCHOR_FRACTION
+        };
+        let dead_zone_fraction = if options.dead_zone.is_finite() {
+            options.dead_zone.clamp(0.0, 0.5)
+        } else {
+            EXTERNAL_DEAD_ZONE_FRACTION
+        };
         let mut scrolled = false;
-        let anchor =
-            self.viewport_offset.y as f32 + viewport.height as f32 * EXTERNAL_ANCHOR_FRACTION;
-        let dead_zone = viewport.height as f32 * EXTERNAL_DEAD_ZONE_FRACTION;
+        let anchor = self.viewport_offset.y as f32 + viewport.height as f32 * anchor_fraction;
+        let dead_zone = viewport.height as f32 * dead_zone_fraction;
         let target_y = target_y as f32;
         if target_y < anchor - dead_zone || target_y > anchor + dead_zone {
             self.viewport_offset.y =
-                (target_y - viewport.height as f32 * EXTERNAL_ANCHOR_FRACTION).max(0.0) as u32;
+                (target_y - viewport.height as f32 * anchor_fraction).max(0.0) as u32;
             scrolled = true;
         }
         if target_x < self.viewport_offset.x
@@ -1797,11 +2079,24 @@ impl App {
             self.clamp_viewport_offset_with(&layout, viewport);
         }
 
-        if self.text_cursor != old_cursor || scrolled || highlight.is_some() {
+        let new_indicator = self.external_indicator.map(|indicator| {
+            (
+                indicator.page_index,
+                indicator.x,
+                indicator.y,
+                indicator.size_px,
+            )
+        });
+        if self.text_cursor != old_cursor || scrolled || old_indicator != new_indicator {
             self.bump_render_nonce();
         }
         self.status = self.default_status();
-        true
+        Ok(NavigationResult {
+            page_index,
+            x: center_x,
+            y: center_y,
+            text_cursor,
+        })
     }
 
     pub fn dark_mode(&self) -> bool {
@@ -1878,14 +2173,6 @@ impl App {
     }
 
     pub fn cursor_bounds_for_page(&self, page: usize) -> Option<PdfRect> {
-        if let Some(highlight) = self.external_highlight
-            && highlight.page_index == page
-            && Instant::now() < highlight.until
-            && self.current_text_cursor() == highlight.cursor
-        {
-            return Some(expand_highlight(highlight.bounds));
-        }
-
         if matches!(
             self.mode,
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock
@@ -4888,5 +5175,60 @@ fn write_bytes_to_command(program: &str, args: &[&str], bytes: &[u8]) -> io::Res
         Err(io::Error::other(format!(
             "clipboard command {program} exited with {status}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod control_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn navigation_options_have_stable_defaults() {
+        let options =
+            parse_navigation_options(&json!({"command": "goto", "page_index": 0})).unwrap();
+        assert_eq!(options.anchor, 0.40);
+        assert_eq!(options.dead_zone, 0.06);
+        assert_eq!(options.feedback, Duration::from_secs(1));
+        assert_eq!(options.indicator_px, None);
+    }
+
+    #[test]
+    fn navigation_options_accept_client_overrides() {
+        let options = parse_navigation_options(&json!({
+            "command": "goto",
+            "page_index": 0,
+            "anchor": 0.25,
+            "dead_zone": 0.1,
+            "feedback_ms": 0,
+            "indicator_px": 24,
+        }))
+        .unwrap();
+        assert_eq!(options.anchor, 0.25);
+        assert_eq!(options.dead_zone, 0.1);
+        assert_eq!(options.feedback, Duration::ZERO);
+        assert_eq!(options.indicator_px, Some(24));
+    }
+
+    #[test]
+    fn navigation_options_reject_invalid_types_and_ranges() {
+        for command in [
+            json!({"anchor": "left"}),
+            json!({"anchor": 1.1}),
+            json!({"dead_zone": -0.1}),
+            json!({"dead_zone": 0.6}),
+            json!({"feedback_ms": -1}),
+            json!({"feedback_ms": EXTERNAL_FEEDBACK_MAX_MS + 1}),
+            json!({"indicator_px": EXTERNAL_INDICATOR_MIN_PX - 1}),
+            json!({"indicator_px": EXTERNAL_INDICATOR_MAX_PX + 1}),
+        ] {
+            assert!(parse_navigation_options(&command).is_err(), "{command}");
+        }
+        assert!(
+            optional_string(&json!({"expected_generation": 1}), "expected_generation").is_err()
+        );
+        assert_eq!(
+            optional_string(&json!({"expected_generation": null}), "expected_generation").unwrap(),
+            None
+        );
     }
 }

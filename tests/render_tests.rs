@@ -1,13 +1,13 @@
 use ratatui::layout::Rect;
 use termpdf::document::{Document, Page, PdfRect};
 use termpdf::render::{
-    ACTIVE_SEARCH_HIGHLIGHT_RGBA, CellPixels, DocumentLayout, DocumentLayoutPage, FrameOffsets,
-    OverlayPlacement, PageBitmapCache, PageBitmapKey, PageRenderCache, PageRenderInfo,
-    RenderedPage, SEARCH_HIGHLIGHT_RGBA, ViewportOffset, ViewportPixels, build_document_layout,
-    build_highlight_mask, build_page_render_plan, build_visible_page_plans,
-    compose_page_overlay_frame, compose_visible_page_frame,
-    compose_visible_page_frame_with_offsets, current_page_for_scroll, invert_rgba_in_place,
-    viewport_pixels,
+    ACTIVE_SEARCH_HIGHLIGHT_RGBA, CellPixels, DestinationIndicator, DocumentLayout,
+    DocumentLayoutPage, FrameOffsets, OverlayPlacement, PageBitmapCache, PageBitmapKey,
+    PageRenderCache, PageRenderInfo, RenderedPage, SEARCH_HIGHLIGHT_RGBA, ViewportOffset,
+    ViewportPixels, build_document_layout, build_highlight_mask, build_page_render_plan,
+    build_visible_page_plans, compose_page_overlay_frame, compose_visible_page_frame,
+    compose_visible_page_frame_with_offsets, compose_visible_page_frame_with_offsets_and_indicator,
+    current_page_for_scroll, invert_rgba_in_place, viewport_pixels,
 };
 
 #[test]
@@ -1028,4 +1028,56 @@ fn page_bitmap_cache_evicts_lru_and_hits_on_touch() {
     assert!(cache.contains(k0));
     assert!(!cache.contains(k1));
     assert!(cache.contains(k2));
+}
+
+#[test]
+fn compose_visible_page_frame_draws_a_localized_destination_indicator() {
+    let source = RenderedPage {
+        page_index: 0,
+        placement_col: 0,
+        placement_row: 0,
+        bitmap_width: 100,
+        bitmap_height: 100,
+        crop_x: 0,
+        crop_y: 0,
+        crop_width: 100,
+        crop_height: 100,
+        placement_columns: 10,
+        placement_rows: 10,
+        rgba: vec![255; 100 * 100 * 4],
+    };
+    let indicator = DestinationIndicator {
+        halo: PdfRect::new(40.0, 40.0, 20.0, 20.0),
+        border: [
+            PdfRect::new(40.0, 58.0, 20.0, 2.0),
+            PdfRect::new(40.0, 40.0, 20.0, 2.0),
+            PdfRect::new(40.0, 42.0, 2.0, 16.0),
+            PdfRect::new(58.0, 42.0, 2.0, 16.0),
+        ],
+    };
+
+    let frame = compose_visible_page_frame_with_offsets_and_indicator(
+        &source,
+        PdfRect::new(0.0, 0.0, 100.0, 100.0),
+        CellPixels {
+            width: 10,
+            height: 10,
+        },
+        false,
+        &[],
+        None,
+        &[],
+        None,
+        Some(indicator),
+        &[],
+        None,
+    );
+
+    let pixel = |x: usize, y: usize| {
+        let index = (y * 100 + x) * 4;
+        &frame.rgba[index..index + 4]
+    };
+    assert_ne!(pixel(50, 50), [255, 255, 255, 255]);
+    assert_ne!(pixel(50, 41), [255, 255, 255, 255]);
+    assert_eq!(pixel(10, 50), [255, 255, 255, 255]);
 }

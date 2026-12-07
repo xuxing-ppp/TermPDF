@@ -15,6 +15,8 @@ pub const SEARCH_HIGHLIGHT_RGBA: [u8; 4] = [255, 235, 59, 96];
 pub const ACTIVE_SEARCH_HIGHLIGHT_RGBA: [u8; 4] = [255, 193, 7, 160];
 pub const SELECTION_HIGHLIGHT_RGBA: [u8; 4] = [3, 169, 244, 120];
 pub const CURSOR_HIGHLIGHT_RGBA: [u8; 4] = SELECTION_HIGHLIGHT_RGBA;
+pub const DESTINATION_HALO_RGBA: [u8; 4] = [255, 152, 0, 45];
+pub const DESTINATION_BORDER_RGBA: [u8; 4] = [255, 87, 34, 230];
 pub const FOLLOW_TAG_BG_RGBA: [u8; 4] = [255, 235, 59, 255];
 pub const FOLLOW_TAG_FG_RGBA: [u8; 4] = [0, 0, 0, 255];
 const FOLLOW_TAG_FONT_SCALE: u32 = 2;
@@ -42,6 +44,12 @@ pub struct ViewportPixels {
 pub struct ViewportOffset {
     pub x: u32,
     pub y: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DestinationIndicator {
+    pub halo: PdfRect,
+    pub border: [PdfRect; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +274,35 @@ pub fn compose_visible_page_frame_with_offsets(
     follow_tags: &[FollowTag],
     frame_offsets: Option<FrameOffsets>,
 ) -> RenderedPage {
+    compose_visible_page_frame_with_offsets_and_indicator(
+        source,
+        page_bbox,
+        cell,
+        dark_mode,
+        passive_highlights,
+        active_highlight,
+        selection_highlights,
+        cursor_highlight,
+        None,
+        follow_tags,
+        frame_offsets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compose_visible_page_frame_with_offsets_and_indicator(
+    source: &RenderedPage,
+    page_bbox: PdfRect,
+    cell: CellPixels,
+    dark_mode: bool,
+    passive_highlights: &[PdfRect],
+    active_highlight: Option<PdfRect>,
+    selection_highlights: &[PdfRect],
+    cursor_highlight: Option<PdfRect>,
+    indicator: Option<DestinationIndicator>,
+    follow_tags: &[FollowTag],
+    frame_offsets: Option<FrameOffsets>,
+) -> RenderedPage {
     let frame_width = u32::from(source.placement_columns.max(1)) * u32::from(cell.width.max(1));
     let frame_height = u32::from(source.placement_rows.max(1)) * u32::from(cell.height.max(1));
     let mut rgba = vec![0u8; (frame_width * frame_height * 4) as usize];
@@ -378,6 +415,35 @@ pub fn compose_visible_page_frame_with_offsets(
             bounds,
             CURSOR_HIGHLIGHT_RGBA,
         );
+    }
+
+    if let Some(indicator) = indicator {
+        blend_pdf_rect_highlight(
+            &mut rgba,
+            frame_width,
+            copy_width,
+            copy_height,
+            frame_offset_x,
+            frame_offset_y,
+            source,
+            page_bbox,
+            indicator.halo,
+            DESTINATION_HALO_RGBA,
+        );
+        for border in indicator.border {
+            blend_pdf_rect_highlight(
+                &mut rgba,
+                frame_width,
+                copy_width,
+                copy_height,
+                frame_offset_x,
+                frame_offset_y,
+                source,
+                page_bbox,
+                border,
+                DESTINATION_BORDER_RGBA,
+            );
+        }
     }
 
     for tag in follow_tags {
@@ -1159,6 +1225,51 @@ pub fn compose_page_overlay_frame(
     cursor_highlight: Option<PdfRect>,
     follow_tags: &[FollowTag],
 ) -> Option<PageOverlayFrame> {
+    compose_page_overlay_frame_with_indicator(
+        page_index,
+        bitmap_width,
+        bitmap_height,
+        crop_x,
+        crop_y,
+        visible_width,
+        visible_height,
+        placement_col,
+        placement_row,
+        frame_offset_x,
+        frame_offset_y,
+        page_bbox,
+        cell,
+        passive_highlights,
+        active_highlight,
+        selection_highlights,
+        cursor_highlight,
+        None,
+        follow_tags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compose_page_overlay_frame_with_indicator(
+    page_index: usize,
+    bitmap_width: u32,
+    bitmap_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    visible_width: u32,
+    visible_height: u32,
+    placement_col: u16,
+    placement_row: u16,
+    frame_offset_x: u16,
+    frame_offset_y: u16,
+    page_bbox: PdfRect,
+    cell: CellPixels,
+    passive_highlights: &[PdfRect],
+    active_highlight: Option<PdfRect>,
+    selection_highlights: &[PdfRect],
+    cursor_highlight: Option<PdfRect>,
+    indicator: Option<DestinationIndicator>,
+    follow_tags: &[FollowTag],
+) -> Option<PageOverlayFrame> {
     if visible_width == 0 || visible_height == 0 {
         return None;
     }
@@ -1199,6 +1310,12 @@ pub fn compose_page_overlay_frame(
     }
     if let Some(bounds) = cursor_highlight {
         push_rect(bounds, CURSOR_HIGHLIGHT_RGBA);
+    }
+    if let Some(indicator) = indicator {
+        push_rect(indicator.halo, DESTINATION_HALO_RGBA);
+        for border in indicator.border {
+            push_rect(border, DESTINATION_BORDER_RGBA);
+        }
     }
 
     let mut projected_tags: Vec<(u32, u32, u32, u32, &FollowTag)> = Vec::new();
