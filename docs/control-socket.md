@@ -79,7 +79,7 @@ page's displayed bounding box, so clients do not need to assume a page size.
 
 ### Optional navigation settings
 
-`goto` accepts five optional fields. They are per-request preferences, not
+`goto` accepts six optional fields. They are per-request preferences, not
 global configuration, and default to the values shown here:
 
 | Field | Default | Range | Meaning |
@@ -87,7 +87,8 @@ global configuration, and default to the values shown here:
 | `anchor` | `0.40` | `0..1` | Vertical viewport anchor from the top. |
 | `dead_zone` | `0.06` | `0..0.5` | Half-height of the no-scroll zone around the anchor, as a fraction of the usable viewport. |
 | `feedback_ms` | `1000` | `0..10000` | Destination indicator lifetime. `0` disables visual feedback. |
-| `indicator_px` | `32` | `8..64` | Indicator diameter in screen pixels. |
+| `indicator_px` | `44` | `8..64` | Indicator diameter in screen pixels. |
+| `indicator_opacity` | `0.45` | `0..1` | Peak indicator opacity. |
 | `snap` | `true` | boolean | Snap to a nearby text glyph. If `false`, navigate to the exact page point. |
 
 Invalid types, non-finite values, or out-of-range values produce an `error`
@@ -168,8 +169,9 @@ In Normal mode, external navigation:
 - scrolls horizontally only when the target is outside the horizontal viewport.
 
 The destination indicator is a single soft translucent circle in the same blue
-as the native cursor. It has a radial alpha falloff, no contrasting border, and
-no second decorative layer. It is centered on the resolved glyph or on the
+as the native cursor. It has no contrasting border and no second decorative
+layer. The inner half of its radius uses the requested peak opacity; the outer
+half fades smoothly to zero. It is centered on the resolved glyph or on the
 exact requested page point.
 
 Cursor snapping is optional. With the default `snap: true`, a glyph is selected
@@ -178,8 +180,8 @@ request over whitespace, a figure, or a remote page position keeps the exact
 coordinates and clears the native text cursor instead of jumping to a distant
 glyph. `snap: false` always keeps the exact requested position.
 
-The circle diameter is measured in screen pixels, so it remains approximately
-the same apparent size at different PDF zoom levels. The indicator does not
+The circle diameter is measured in screen pixels and defaults to 44 px, so it
+remains approximately the same apparent size at different PDF zoom levels. The indicator does not
 select text and does not highlight an entire line. A new navigation replaces
 it; expiry, document reload, and viewer exit clear it.
 

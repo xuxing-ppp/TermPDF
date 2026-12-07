@@ -1459,7 +1459,7 @@ fn external_indicator_is_localized_replaced_and_does_not_select_text() {
     let normal_cursor = app.cursor_bounds_for_page(0).expect("native cursor");
     assert_eq!(normal_cursor.width, glyph.width);
     let (_, first) = app.external_indicator_bounds().expect("indicator");
-    assert!((first.width - 32.0).abs() < 0.01, "{first:?}");
+    assert!((first.width - 44.0).abs() < 0.01, "{first:?}");
     assert!(first.width > normal_cursor.width);
     assert!(first.height > normal_cursor.height);
     assert!(app.selection_ranges().is_empty());

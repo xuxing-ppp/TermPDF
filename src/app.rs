@@ -53,7 +53,8 @@ const EXTERNAL_ANCHOR_FRACTION: f32 = 0.40;
 const EXTERNAL_DEAD_ZONE_FRACTION: f32 = 0.06;
 const EXTERNAL_FEEDBACK_DURATION: Duration = Duration::from_secs(1);
 const EXTERNAL_FEEDBACK_MAX_MS: u64 = 10_000;
-const EXTERNAL_INDICATOR_DEFAULT_PX: u32 = 32;
+const EXTERNAL_INDICATOR_DEFAULT_PX: u32 = 44;
+const EXTERNAL_INDICATOR_DEFAULT_OPACITY: f32 = 0.45;
 const EXTERNAL_SNAP_RADIUS_PX: f32 = 24.0;
 const EXTERNAL_INDICATOR_MIN_PX: u32 = 8;
 const EXTERNAL_INDICATOR_MAX_PX: u32 = 64;
@@ -255,6 +256,7 @@ pub struct NavigationOptions {
     pub dead_zone: f32,
     pub feedback: Duration,
     pub indicator_px: Option<u32>,
+    pub indicator_opacity: f32,
     pub snap: bool,
 }
 
@@ -265,6 +267,7 @@ impl Default for NavigationOptions {
             dead_zone: EXTERNAL_DEAD_ZONE_FRACTION,
             feedback: EXTERNAL_FEEDBACK_DURATION,
             indicator_px: None,
+            indicator_opacity: EXTERNAL_INDICATOR_DEFAULT_OPACITY,
             snap: true,
         }
     }
@@ -290,6 +293,7 @@ struct ExternalIndicator {
     x: f32,
     y: f32,
     size_px: u32,
+    opacity: f32,
     until: Instant,
 }
 
@@ -315,6 +319,7 @@ impl ExternalIndicator {
                 outer * scale_x,
                 outer * scale_y,
             ),
+            opacity: self.opacity.clamp(0.0, 1.0),
         })
     }
 }
@@ -916,6 +921,19 @@ fn parse_navigation_options(command: &Value) -> Result<NavigationOptions, String
         options.snap = value
             .as_bool()
             .ok_or_else(|| "snap must be a boolean".to_string())?;
+    }
+
+    if let Some(value) = command
+        .get("indicator_opacity")
+        .filter(|value| !value.is_null())
+    {
+        let value = value
+            .as_f64()
+            .ok_or_else(|| "indicator_opacity must be a number".to_string())?;
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err("indicator_opacity must be between 0 and 1".to_string());
+        }
+        options.indicator_opacity = value as f32;
     }
 
     if let Some(value) = command.get("indicator_px").filter(|value| !value.is_null()) {
@@ -2041,6 +2059,7 @@ impl App {
                     .indicator_px
                     .unwrap_or(EXTERNAL_INDICATOR_DEFAULT_PX)
                     .clamp(EXTERNAL_INDICATOR_MIN_PX, EXTERNAL_INDICATOR_MAX_PX),
+                opacity: options.indicator_opacity,
                 until: Instant::now() + options.feedback,
             })
         };
@@ -5200,6 +5219,7 @@ mod control_protocol_tests {
         assert_eq!(options.dead_zone, 0.06);
         assert_eq!(options.feedback, Duration::from_secs(1));
         assert_eq!(options.indicator_px, None);
+        assert_eq!(options.indicator_opacity, 0.45);
         assert!(options.snap);
     }
 
@@ -5212,6 +5232,7 @@ mod control_protocol_tests {
             "dead_zone": 0.1,
             "feedback_ms": 0,
             "indicator_px": 24,
+            "indicator_opacity": 0.2,
             "snap": false,
         }))
         .unwrap();
@@ -5219,6 +5240,7 @@ mod control_protocol_tests {
         assert_eq!(options.dead_zone, 0.1);
         assert_eq!(options.feedback, Duration::ZERO);
         assert_eq!(options.indicator_px, Some(24));
+        assert_eq!(options.indicator_opacity, 0.2);
         assert!(!options.snap);
     }
 
@@ -5233,6 +5255,9 @@ mod control_protocol_tests {
             json!({"feedback_ms": EXTERNAL_FEEDBACK_MAX_MS + 1}),
             json!({"indicator_px": EXTERNAL_INDICATOR_MIN_PX - 1}),
             json!({"indicator_px": EXTERNAL_INDICATOR_MAX_PX + 1}),
+            json!({"indicator_opacity": "bright"}),
+            json!({"indicator_opacity": -0.1}),
+            json!({"indicator_opacity": 1.1}),
             json!({"snap": "yes"}),
         ] {
             assert!(parse_navigation_options(&command).is_err(), "{command}");

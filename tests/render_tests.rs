@@ -5,7 +5,8 @@ use termpdf::render::{
     DocumentLayoutPage, FrameOffsets, OverlayPlacement, PageBitmapCache, PageBitmapKey,
     PageRenderCache, PageRenderInfo, RenderedPage, SEARCH_HIGHLIGHT_RGBA, ViewportOffset,
     ViewportPixels, build_document_layout, build_highlight_mask, build_page_render_plan,
-    build_visible_page_plans, compose_page_overlay_frame, compose_visible_page_frame,
+    build_visible_page_plans, compose_page_overlay_frame,
+    compose_page_overlay_frame_with_indicator, compose_visible_page_frame,
     compose_visible_page_frame_with_offsets, compose_visible_page_frame_with_offsets_and_indicator,
     current_page_for_scroll, invert_rgba_in_place, viewport_pixels,
 };
@@ -1048,6 +1049,7 @@ fn compose_visible_page_frame_draws_a_localized_destination_indicator() {
     };
     let indicator = DestinationIndicator {
         bounds: PdfRect::new(40.0, 40.0, 20.0, 20.0),
+        opacity: 0.45,
     };
 
     let frame = compose_visible_page_frame_with_offsets_and_indicator(
@@ -1074,4 +1076,42 @@ fn compose_visible_page_frame_draws_a_localized_destination_indicator() {
     assert_ne!(pixel(50, 50), [255, 255, 255, 255]);
     assert_ne!(pixel(45, 45), [255, 255, 255, 255]);
     assert_eq!(pixel(10, 50), [255, 255, 255, 255]);
+}
+
+#[test]
+fn destination_indicator_has_a_uniform_inner_half_and_soft_outer_fade() {
+    let overlay = compose_page_overlay_frame_with_indicator(
+        0,
+        44,
+        44,
+        0,
+        0,
+        44,
+        44,
+        0,
+        0,
+        0,
+        0,
+        PdfRect::new(0.0, 0.0, 44.0, 44.0),
+        CellPixels {
+            width: 1,
+            height: 1,
+        },
+        &[],
+        None,
+        &[],
+        None,
+        Some(DestinationIndicator {
+            bounds: PdfRect::new(0.0, 0.0, 44.0, 44.0),
+            opacity: 0.45,
+        }),
+        &[],
+    )
+    .expect("indicator overlay");
+
+    let alpha = |x: usize, y: usize| overlay.rgba[(y * 44 + x) * 4 + 3];
+    assert_eq!(alpha(22, 22), 115);
+    assert_eq!(alpha(30, 22), 115);
+    let outer = alpha(38, 22);
+    assert!(outer > 0 && outer < 115, "outer alpha {outer}");
 }

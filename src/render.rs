@@ -48,6 +48,7 @@ pub struct ViewportOffset {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DestinationIndicator {
     pub bounds: PdfRect,
+    pub opacity: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,6 +427,7 @@ pub fn compose_visible_page_frame_with_offsets_and_indicator(
             source,
             page_bbox,
             indicator.bounds,
+            indicator.opacity,
         );
     }
 
@@ -977,6 +979,7 @@ fn blend_destination_circle(
     source: &RenderedPage,
     page_bbox: PdfRect,
     bounds: PdfRect,
+    opacity: f32,
 ) {
     let Some((left, top, right, bottom)) = project_pdf_rect_edges(
         source.bitmap_width,
@@ -1003,6 +1006,7 @@ fn blend_destination_circle(
             frame_offset_x as i32 + visible_width as i32,
             frame_offset_y as i32 + visible_height as i32,
         ],
+        opacity,
         DESTINATION_INDICATOR_RGBA,
     );
 }
@@ -1016,6 +1020,7 @@ fn draw_soft_circle(
     right: i32,
     bottom: i32,
     clip: [i32; 4],
+    opacity: f32,
     color: [u8; 4],
 ) {
     if right <= left || bottom <= top || stride_width == 0 {
@@ -1041,7 +1046,14 @@ fn draw_soft_circle(
             if distance >= 1.0 {
                 continue;
             }
-            let alpha = (color[3] as f32 * (1.0 - distance)).round() as u8;
+            let radius = distance.sqrt();
+            let falloff = if radius <= 0.5 {
+                1.0
+            } else {
+                let t = ((radius - 0.5) * 2.0).clamp(0.0, 1.0);
+                1.0 - t * t * (3.0 - 2.0 * t)
+            };
+            let alpha = (opacity.clamp(0.0, 1.0) * 255.0 * falloff).round() as u8;
             if alpha == 0 {
                 continue;
             }
@@ -1426,7 +1438,7 @@ pub fn compose_page_overlay_frame_with_indicator(
         }
     }
 
-    if rects.is_empty() && projected_tags.is_empty() {
+    if rects.is_empty() && projected_tags.is_empty() && indicator_pixels.is_none() {
         return None;
     }
 
@@ -1481,18 +1493,17 @@ pub fn compose_page_overlay_frame_with_indicator(
     }
 
     if indicator_pixels.is_some()
-        && let Some((left, top, right, bottom)) = indicator.and_then(|indicator| {
-            project_pdf_rect_edges(
-                bitmap_width,
-                bitmap_height,
-                crop_x,
-                crop_y,
-                page_bbox,
-                indicator.bounds,
-                visible_width,
-                visible_height,
-            )
-        })
+        && let Some(indicator) = indicator
+        && let Some((left, top, right, bottom)) = project_pdf_rect_edges(
+            bitmap_width,
+            bitmap_height,
+            crop_x,
+            crop_y,
+            page_bbox,
+            indicator.bounds,
+            visible_width,
+            visible_height,
+        )
     {
         draw_soft_circle(
             &mut rgba,
@@ -1502,6 +1513,7 @@ pub fn compose_page_overlay_frame_with_indicator(
             right - min_x as i32,
             bottom - min_y as i32,
             [0, 0, width as i32, height as i32],
+            indicator.opacity,
             DESTINATION_INDICATOR_RGBA,
         );
     }
