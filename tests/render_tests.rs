@@ -1047,13 +1047,7 @@ fn compose_visible_page_frame_draws_a_localized_destination_indicator() {
         rgba: vec![255; 100 * 100 * 4],
     };
     let indicator = DestinationIndicator {
-        halo: PdfRect::new(40.0, 40.0, 20.0, 20.0),
-        border: [
-            PdfRect::new(40.0, 58.0, 20.0, 2.0),
-            PdfRect::new(40.0, 40.0, 20.0, 2.0),
-            PdfRect::new(40.0, 42.0, 2.0, 16.0),
-            PdfRect::new(58.0, 42.0, 2.0, 16.0),
-        ],
+        bounds: PdfRect::new(40.0, 40.0, 20.0, 20.0),
     };
 
     let frame = compose_visible_page_frame_with_offsets_and_indicator(
@@ -1078,6 +1072,6 @@ fn compose_visible_page_frame_draws_a_localized_destination_indicator() {
         &frame.rgba[index..index + 4]
     };
     assert_ne!(pixel(50, 50), [255, 255, 255, 255]);
-    assert_ne!(pixel(50, 41), [255, 255, 255, 255]);
+    assert_ne!(pixel(45, 45), [255, 255, 255, 255]);
     assert_eq!(pixel(10, 50), [255, 255, 255, 255]);
 }

@@ -37,9 +37,9 @@ fn run_view(options: PdfBackendOptions) -> color_eyre::Result<()> {
     // Terminals that leave TIOCGWINSZ pixel fields empty still answer escape queries.
     let _ = termpdf::term_pixels::prime_cell_pixels(Duration::from_millis(150));
     // Probe for Kitty graphics support before entering the alternate screen.
-    // Text-only mode does not need the probe and must not leave graphics query
-    // responses available as keyboard input.
-    let kitty_probe = if options.kitty_override == Some(false) {
+    // Explicit --force-kitty and --text-only modes do not need the probe and
+    // must not leave graphics query responses available as keyboard input.
+    let kitty_probe = if options.kitty_override.is_some() {
         None
     } else {
         termpdf::kitty::probe_kitty_graphics(Duration::from_millis(150))

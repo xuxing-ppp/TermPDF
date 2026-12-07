@@ -65,8 +65,8 @@ may send several commands before reading events.
 
 - `state` returns the current document and viewport state.
 - `ping` returns `pong`.
-- `goto` moves the native text cursor to the nearest glyph on
-  `page_index` at PDF point `(x, y)`.
+- `goto` navigates to PDF point `(x, y)` on `page_index`. With snapping enabled,
+  it may also move the native text cursor to a glyph near that point.
 
 `page_index` is zero-based. `expected_generation` is optional. When present and
 different from the generation of the loaded document, the request is rejected
@@ -79,7 +79,7 @@ page's displayed bounding box, so clients do not need to assume a page size.
 
 ### Optional navigation settings
 
-`goto` accepts four optional fields. They are per-request preferences, not
+`goto` accepts five optional fields. They are per-request preferences, not
 global configuration, and default to the values shown here:
 
 | Field | Default | Range | Meaning |
@@ -87,7 +87,8 @@ global configuration, and default to the values shown here:
 | `anchor` | `0.40` | `0..1` | Vertical viewport anchor from the top. |
 | `dead_zone` | `0.06` | `0..0.5` | Half-height of the no-scroll zone around the anchor, as a fraction of the usable viewport. |
 | `feedback_ms` | `1000` | `0..10000` | Destination indicator lifetime. `0` disables visual feedback. |
-| `indicator_px` | automatic | `8..64` | Outer indicator size in screen pixels. |
+| `indicator_px` | `32` | `8..64` | Indicator diameter in screen pixels. |
+| `snap` | `true` | boolean | Snap to a nearby text glyph. If `false`, navigate to the exact page point. |
 
 Invalid types, non-finite values, or out-of-range values produce an `error`
 event and leave the viewer unchanged. Clients that do not use these fields get
@@ -157,7 +158,7 @@ Normal mode or retry after the interaction ends.
 
 In Normal mode, external navigation:
 
-- moves the native text cursor to the nearest glyph;
+- optionally moves the native text cursor to a glyph within the snap radius;
 - leaves the cursor's normal highlight independent from the destination marker;
 - places the resolved position near the vertical anchor when it is outside the
   dead zone;
@@ -166,16 +167,25 @@ In Normal mode, external navigation:
 - preserves zoom;
 - scrolls horizontally only when the target is outside the horizontal viewport.
 
-The destination indicator is a localized amber ring with a translucent halo,
-centered on the resolved glyph or page point. Its outer size is measured in
-screen pixels, so it remains approximately the same apparent size at different
-PDF zoom levels. The indicator does not select text and does not highlight an
-entire line. A new navigation replaces it; expiry, document reload, and viewer
-exit clear it.
+The destination indicator is a single soft translucent circle in the same blue
+as the native cursor. It has a radial alpha falloff, no contrasting border, and
+no second decorative layer. It is centered on the resolved glyph or on the
+exact requested page point.
+
+Cursor snapping is optional. With the default `snap: true`, a glyph is selected
+only when its center is within 24 screen pixels of the requested point. A
+request over whitespace, a figure, or a remote page position keeps the exact
+coordinates and clears the native text cursor instead of jumping to a distant
+glyph. `snap: false` always keeps the exact requested position.
+
+The circle diameter is measured in screen pixels, so it remains approximately
+the same apparent size at different PDF zoom levels. The indicator does not
+select text and does not highlight an entire line. A new navigation replaces
+it; expiry, document reload, and viewer exit clear it.
 
 The current implementation is intentionally static. Animating the pulse would
-require repeated overlay-frame rebuilds and Kitty image updates; the static ring
-provides clear feedback at one overlay update per navigation.
+require repeated overlay-frame rebuilds and Kitty image updates; the static
+circle provides clear feedback at one overlay update per navigation.
 
 ## Generation and reload semantics
 
@@ -214,8 +224,9 @@ send `expected_generation` and treat `stale` as a retry signal.
 - At most 8 pending connections are accepted per event-loop pass.
 - The read buffer is bounded to 1 MiB. A client that sends an oversized line is
   disconnected.
-- At most 64 complete commands are processed per poll. Exceeding the queue
-  disconnects the client instead of buffering without bound.
+- At most 64 complete protocol lines are processed per poll, including malformed
+  JSON. Exceeding the line or command bound disconnects the client instead of
+  buffering or processing without bound.
 - A slow client that fills the 1 MiB write buffer is disconnected; events are
   never allowed to grow without bound.
 - Malformed JSON, invalid fields, and unknown commands produce an `error` event

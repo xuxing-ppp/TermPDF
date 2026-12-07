@@ -53,6 +53,8 @@ const EXTERNAL_ANCHOR_FRACTION: f32 = 0.40;
 const EXTERNAL_DEAD_ZONE_FRACTION: f32 = 0.06;
 const EXTERNAL_FEEDBACK_DURATION: Duration = Duration::from_secs(1);
 const EXTERNAL_FEEDBACK_MAX_MS: u64 = 10_000;
+const EXTERNAL_INDICATOR_DEFAULT_PX: u32 = 32;
+const EXTERNAL_SNAP_RADIUS_PX: f32 = 24.0;
 const EXTERNAL_INDICATOR_MIN_PX: u32 = 8;
 const EXTERNAL_INDICATOR_MAX_PX: u32 = 64;
 const MOUSE_SCROLL_ROWS: u32 = 3;
@@ -253,6 +255,7 @@ pub struct NavigationOptions {
     pub dead_zone: f32,
     pub feedback: Duration,
     pub indicator_px: Option<u32>,
+    pub snap: bool,
 }
 
 impl Default for NavigationOptions {
@@ -262,6 +265,7 @@ impl Default for NavigationOptions {
             dead_zone: EXTERNAL_DEAD_ZONE_FRACTION,
             feedback: EXTERNAL_FEEDBACK_DURATION,
             indicator_px: None,
+            snap: true,
         }
     }
 }
@@ -304,55 +308,15 @@ impl ExternalIndicator {
         let outer = self
             .size_px
             .clamp(EXTERNAL_INDICATOR_MIN_PX, EXTERNAL_INDICATOR_MAX_PX) as f32;
-        let border = 2.0_f32.min(outer / 2.0);
-        let halo = outer + 6.0;
-        let outer_half_x = outer * scale_x / 2.0;
-        let outer_half_y = outer * scale_y / 2.0;
-        let inner_half_x = ((outer - border * 2.0) * scale_x / 2.0).max(0.0);
-        let inner_half_y = ((outer - border * 2.0) * scale_y / 2.0).max(0.0);
-        let halo_rect = PdfRect::new(
-            self.x - halo * scale_x / 2.0,
-            self.y - halo * scale_y / 2.0,
-            halo * scale_x,
-            halo * scale_y,
-        );
-        let top = PdfRect::new(
-            self.x - outer_half_x,
-            self.y + inner_half_y,
-            outer * scale_x,
-            (outer_half_y - inner_half_y).max(0.0),
-        );
-        let bottom = PdfRect::new(
-            self.x - outer_half_x,
-            self.y - outer_half_y,
-            outer * scale_x,
-            (outer_half_y - inner_half_y).max(0.0),
-        );
-        let left = PdfRect::new(
-            self.x - outer_half_x,
-            self.y - inner_half_y,
-            (outer_half_x - inner_half_x).max(0.0),
-            inner_half_y * 2.0,
-        );
-        let right = PdfRect::new(
-            self.x + inner_half_x,
-            self.y - inner_half_y,
-            (outer_half_x - inner_half_x).max(0.0),
-            inner_half_y * 2.0,
-        );
         Some(DestinationIndicator {
-            halo: halo_rect,
-            border: [top, bottom, left, right],
+            bounds: PdfRect::new(
+                self.x - outer * scale_x / 2.0,
+                self.y - outer * scale_y / 2.0,
+                outer * scale_x,
+                outer * scale_y,
+            ),
         })
     }
-}
-
-fn default_indicator_px(cell: crate::render::CellPixels) -> u32 {
-    let cell_width = u32::from(cell.width.max(1));
-    let cell_height = u32::from(cell.height.max(1));
-    (cell_width * 2)
-        .min(cell_height)
-        .clamp(EXTERNAL_INDICATOR_MIN_PX, EXTERNAL_INDICATOR_MAX_PX)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -473,6 +437,7 @@ pub fn run(
     let mut outline_open_prev = false;
     let mut cached_window: Option<terminal::WindowSize> = None;
     let mut last_image_key: Option<(u64, Rect, (u16, u16, u16, u16), Option<usize>)> = None;
+    let mut invalidate_kitty_images = false;
     let allow_kitty_crop =
         std::env::var_os("TERMPDF_KITTY_CROP").as_deref() != Some(OsStr::new("0"));
     let mut watch_state = if options.watch_mode {
@@ -533,6 +498,23 @@ pub fn run(
                         }
                     };
                     let use_crop_layer = allow_kitty_crop && cell_pixels_known(&window);
+
+                    if invalidate_kitty_images {
+                        // Zellij drops Kitty image data when a pane or the outer
+                        // terminal is resized. Invalidate both renderers once so
+                        // the next frame re-uploads visible pages instead of
+                        // reusing image IDs the terminal no longer knows.
+                        let stdout = io::stdout();
+                        let mut writer = BufWriter::new(stdout.lock());
+                        for command in renderer_state.clear_commands() {
+                            let command = wrap_command_for_transport(&command, transport);
+                            writer.write_all(command.as_bytes())?;
+                        }
+                        layered_renderer.clear_all(transport, &mut writer)?;
+                        writer.flush()?;
+                        last_image_key = None;
+                        invalidate_kitty_images = false;
+                    }
 
                     if outline_open && !outline_open_prev {
                         let stdout = io::stdout();
@@ -600,6 +582,9 @@ pub fn run(
                 let commands = control_server.poll()?;
                 let mut control_redraw = false;
                 for command in commands {
+                    if !control_server.is_connected() {
+                        break;
+                    }
                     control_redraw |= handle_control_command(app, control_server, &command);
                 }
                 if control_redraw {
@@ -628,6 +613,7 @@ pub fn run(
                 let (saw_meaningful, saw_resize) = inspect_event_batch(&batch);
                 if saw_resize {
                     cached_window = None;
+                    invalidate_kitty_images = true;
                 }
                 app.handle_events(batch);
                 if let Some(click) = app.take_external_click()
@@ -924,6 +910,12 @@ fn parse_navigation_options(command: &Value) -> Result<NavigationOptions, String
             ));
         }
         options.feedback = Duration::from_millis(value);
+    }
+
+    if let Some(value) = command.get("snap").filter(|value| !value.is_null()) {
+        options.snap = value
+            .as_bool()
+            .ok_or_else(|| "snap must be a boolean".to_string())?;
     }
 
     if let Some(value) = command.get("indicator_px").filter(|value| !value.is_null()) {
@@ -1857,7 +1849,7 @@ impl App {
             page_layout.bitmap_width,
             page_layout.bitmap_height,
         )?;
-        Some((indicator.page_index, render.halo))
+        Some((indicator.page_index, render.bounds))
     }
 
     fn destination_indicator_for_page(
@@ -1947,25 +1939,34 @@ impl App {
         page_index: usize,
         x: f32,
         y: f32,
+        max_distance_px: Option<f32>,
+        bitmap_width: u32,
+        bitmap_height: u32,
     ) -> Option<PdfRect> {
         self.text_cursor = None;
         self.focused_ref = None;
         self.focused_image = None;
         self.pending_image_copy = None;
 
+        let max_distance_px = max_distance_px?;
         let page = self.document.pages.get(page_index)?;
+        let scale_x = page.bbox.width.max(1.0) / bitmap_width.max(1) as f32;
+        let scale_y = page.bbox.height.max(1.0) / bitmap_height.max(1) as f32;
         let mut best: Option<(usize, usize, PdfRect, f32)> = None;
         for (line_index, line) in page.lines.iter().enumerate() {
             for (glyph_index, glyph) in line.glyphs.iter().enumerate() {
-                let dx = glyph.bbox.x + glyph.bbox.width / 2.0 - x;
-                let dy = glyph.bbox.y + glyph.bbox.height / 2.0 - y;
+                let dx = (glyph.bbox.x + glyph.bbox.width / 2.0 - x) / scale_x;
+                let dy = (glyph.bbox.y + glyph.bbox.height / 2.0 - y) / scale_y;
                 let distance = dx * dx + dy * dy;
                 if best.is_none_or(|(_, _, _, best_distance)| distance < best_distance) {
                     best = Some((line_index, glyph_index, glyph.bbox, distance));
                 }
             }
         }
-        let (line, glyph, bounds, _) = best?;
+        let (line, glyph, bounds, distance) = best?;
+        if distance.sqrt() > max_distance_px {
+            return None;
+        }
         self.text_cursor = Some(TextCursor {
             page: page_index,
             line,
@@ -2013,7 +2014,14 @@ impl App {
                 indicator.size_px,
             )
         });
-        let glyph = self.set_text_cursor_at_page_point(page_index, x, y);
+        let glyph = self.set_text_cursor_at_page_point(
+            page_index,
+            x,
+            y,
+            options.snap.then_some(EXTERNAL_SNAP_RADIUS_PX),
+            page_layout.bitmap_width,
+            page_layout.bitmap_height,
+        );
         let (center_x, center_y, text_cursor) = match glyph {
             Some(bounds) => (
                 bounds.x + bounds.width / 2.0,
@@ -2031,7 +2039,7 @@ impl App {
                 y: center_y,
                 size_px: options
                     .indicator_px
-                    .unwrap_or_else(|| default_indicator_px(viewport.cell))
+                    .unwrap_or(EXTERNAL_INDICATOR_DEFAULT_PX)
                     .clamp(EXTERNAL_INDICATOR_MIN_PX, EXTERNAL_INDICATOR_MAX_PX),
                 until: Instant::now() + options.feedback,
             })
@@ -2064,7 +2072,9 @@ impl App {
         let anchor = self.viewport_offset.y as f32 + viewport.height as f32 * anchor_fraction;
         let dead_zone = viewport.height as f32 * dead_zone_fraction;
         let target_y = target_y as f32;
-        if target_y < anchor - dead_zone || target_y > anchor + dead_zone {
+        let visible_y = target_y >= self.viewport_offset.y as f32
+            && target_y < (self.viewport_offset.y + viewport.height) as f32;
+        if !visible_y || target_y < anchor - dead_zone || target_y > anchor + dead_zone {
             self.viewport_offset.y =
                 (target_y - viewport.height as f32 * anchor_fraction).max(0.0) as u32;
             scrolled = true;
@@ -5190,6 +5200,7 @@ mod control_protocol_tests {
         assert_eq!(options.dead_zone, 0.06);
         assert_eq!(options.feedback, Duration::from_secs(1));
         assert_eq!(options.indicator_px, None);
+        assert!(options.snap);
     }
 
     #[test]
@@ -5201,12 +5212,14 @@ mod control_protocol_tests {
             "dead_zone": 0.1,
             "feedback_ms": 0,
             "indicator_px": 24,
+            "snap": false,
         }))
         .unwrap();
         assert_eq!(options.anchor, 0.25);
         assert_eq!(options.dead_zone, 0.1);
         assert_eq!(options.feedback, Duration::ZERO);
         assert_eq!(options.indicator_px, Some(24));
+        assert!(!options.snap);
     }
 
     #[test]
@@ -5220,6 +5233,7 @@ mod control_protocol_tests {
             json!({"feedback_ms": EXTERNAL_FEEDBACK_MAX_MS + 1}),
             json!({"indicator_px": EXTERNAL_INDICATOR_MIN_PX - 1}),
             json!({"indicator_px": EXTERNAL_INDICATOR_MAX_PX + 1}),
+            json!({"snap": "yes"}),
         ] {
             assert!(parse_navigation_options(&command).is_err(), "{command}");
         }

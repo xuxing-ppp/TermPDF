@@ -1325,12 +1325,12 @@ fn offset_document() -> Document {
 fn external_navigation_anchors_targets_outside_the_dead_zone() {
     let mut app = App::new(tall_document());
 
-    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
     assert_eq!(app.viewport_offset().y, 30);
 
     // The target is now inside the dead zone around the anchor, so the
     // viewport must not move again.
-    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
     assert_eq!(app.viewport_offset().y, 30);
 }
 
@@ -1363,8 +1363,54 @@ fn external_navigation_scrolls_horizontally_only_when_needed() {
 fn external_navigation_uses_page_relative_coordinates_with_nonzero_origin() {
     let mut app = App::new(offset_document());
 
-    assert!(app.navigate_to_page_point(0, 150.0, 240.0));
+    assert!(app.navigate_to_page_point(0, 65.0, 240.0));
     assert_eq!(app.text_cursor().glyph, 1);
+}
+
+#[test]
+fn external_navigation_keeps_exact_coordinates_when_no_glyph_is_nearby() {
+    let mut app = App::new(tall_document());
+    let result = app
+        .navigate_to_page_point_with_options(0, 100.0, 100.0, NavigationOptions::default())
+        .expect("navigation");
+
+    assert!(!result.text_cursor);
+    assert!((result.x - 100.0).abs() < 0.01, "{result:?}");
+    assert!((result.y - 100.0).abs() < 0.01, "{result:?}");
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    assert!(bounds.x < 100.0 && bounds.x + bounds.width > 100.0);
+    assert!(bounds.y < 100.0 && bounds.y + bounds.height > 100.0);
+}
+
+#[test]
+fn external_navigation_can_disable_cursor_snapping() {
+    let mut app = App::new(tall_document());
+    let options = NavigationOptions {
+        snap: false,
+        ..NavigationOptions::default()
+    };
+    let result = app
+        .navigate_to_page_point_with_options(0, 15.0, 210.0, options)
+        .expect("navigation");
+
+    assert!(!result.text_cursor);
+    assert!((result.x - 15.0).abs() < 0.01, "{result:?}");
+    assert!((result.y - 210.0).abs() < 0.01, "{result:?}");
+}
+
+#[test]
+fn external_navigation_reveals_targets_outside_the_viewport_even_in_a_large_dead_zone() {
+    let mut app = App::new(tall_document());
+    let options = NavigationOptions {
+        anchor: 0.9,
+        dead_zone: 0.5,
+        snap: false,
+        ..NavigationOptions::default()
+    };
+    app.navigate_to_page_point_with_options(1, 100.0, 395.0, options)
+        .expect("navigation");
+
+    assert!(app.viewport_offset().y > 0);
 }
 
 #[test]
@@ -1376,7 +1422,7 @@ fn external_navigation_ignores_unknown_pages() {
 #[test]
 fn page_point_at_cell_maps_visible_cells_and_skips_gaps() {
     let mut app = App::new(tall_document());
-    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
 
     let point = app.page_point_at_cell(50, 8).expect("cursor cell");
     assert_eq!(point.page_index, 0);
@@ -1390,7 +1436,7 @@ fn page_point_at_cell_maps_visible_cells_and_skips_gaps() {
 #[test]
 fn keyboard_navigation_event_reports_the_native_cursor() {
     let mut app = App::new(tall_document());
-    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
 
     app.handle_key(KeyEvent::from(KeyCode::Char('s')));
     let point = app.take_external_cursor().expect("cursor event");
@@ -1403,7 +1449,7 @@ fn keyboard_navigation_event_reports_the_native_cursor() {
 fn external_indicator_is_localized_replaced_and_does_not_select_text() {
     let mut app = App::new(tall_document());
     let result = app
-        .navigate_to_page_point_with_options(0, 100.0, 200.0, NavigationOptions::default())
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, NavigationOptions::default())
         .expect("navigation");
     assert!(result.text_cursor);
     assert!((result.x - 15.0).abs() < 0.01, "{result:?}");
@@ -1413,11 +1459,12 @@ fn external_indicator_is_localized_replaced_and_does_not_select_text() {
     let normal_cursor = app.cursor_bounds_for_page(0).expect("native cursor");
     assert_eq!(normal_cursor.width, glyph.width);
     let (_, first) = app.external_indicator_bounds().expect("indicator");
+    assert!((first.width - 32.0).abs() < 0.01, "{first:?}");
     assert!(first.width > normal_cursor.width);
     assert!(first.height > normal_cursor.height);
     assert!(app.selection_ranges().is_empty());
 
-    assert!(app.navigate_to_page_point(0, 100.0, 20.0));
+    assert!(app.navigate_to_page_point(0, 15.0, 20.0));
     let (_, second) = app.external_indicator_bounds().expect("replaced indicator");
     assert!(second.y < first.y);
 }
@@ -1425,10 +1472,10 @@ fn external_indicator_is_localized_replaced_and_does_not_select_text() {
 #[test]
 fn external_indicator_keeps_screen_size_across_zoom() {
     let mut app = App::new(tall_document());
-    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
     let (_, before) = app.external_indicator_bounds().expect("indicator");
     let result = app
-        .navigate_to_page_point_with_options(0, 100.0, 200.0, NavigationOptions::default())
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, NavigationOptions::default())
         .expect("navigation");
     assert!(result.text_cursor);
 
@@ -1450,7 +1497,7 @@ fn external_indicator_keeps_screen_size_across_zoom() {
 #[test]
 fn external_indicator_expires_without_changing_the_cursor() {
     let mut app = App::new(tall_document());
-    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
     assert!(app.external_indicator_bounds().is_some());
     let glyph = app.document().pages[0].lines[0].glyphs[1].bbox;
 
@@ -1465,7 +1512,7 @@ fn external_indicator_expires_without_changing_the_cursor() {
 #[test]
 fn document_replacement_invalidates_the_external_indicator() {
     let mut app = App::new(tall_document());
-    assert!(app.navigate_to_page_point(0, 100.0, 200.0));
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
     assert!(app.external_indicator_bounds().is_some());
 
     app.replace_document_preserving_view_position(tall_document());
@@ -1481,7 +1528,7 @@ fn external_navigation_can_disable_visual_feedback() {
         ..NavigationOptions::default()
     };
     let result = app
-        .navigate_to_page_point_with_options(0, 100.0, 200.0, options)
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, options)
         .expect("navigation");
 
     assert!(result.text_cursor);
@@ -1495,7 +1542,7 @@ fn external_navigation_declines_non_normal_modes_without_changing_state() {
     app.handle_key(KeyEvent::from(KeyCode::Char('b')));
     let before = app.text_cursor();
     let error = app
-        .navigate_to_page_point_with_options(0, 100.0, 200.0, NavigationOptions::default())
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, NavigationOptions::default())
         .expect_err("search mode must decline navigation");
     assert_eq!(error, NavigationError::Unavailable("search"));
     assert_eq!(app.mode(), Mode::Search);
@@ -1505,7 +1552,7 @@ fn external_navigation_declines_non_normal_modes_without_changing_state() {
     let mut visual = App::new(tall_document());
     visual.handle_key(KeyEvent::from(KeyCode::Char('v')));
     let error = visual
-        .navigate_to_page_point_with_options(0, 100.0, 200.0, NavigationOptions::default())
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, NavigationOptions::default())
         .expect_err("visual mode must decline navigation");
     assert_eq!(error, NavigationError::Unavailable("visual"));
     assert_eq!(visual.mode(), Mode::Visual);

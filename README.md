@@ -12,10 +12,12 @@ It focuses on reader-oriented navigation for kitty-compatible terminals, with im
 
 - Added an optional Unix control socket for generic external navigation and cursor/click events.
 - Normalized rotated pages and nonzero page-box origins so extracted text, links, images, overlays, and control coordinates match the rendered page.
-- Added a screen-relative destination ring and 40% anchor / 6% dead-zone defaults for external navigation, with optional per-request anchor, dead-zone, feedback-duration, and indicator-size settings.
+- Added a screen-relative soft destination circle and 40% anchor / 6% dead-zone defaults for external navigation, with optional per-request anchor, dead-zone, feedback-duration, indicator-size, and cursor-snapping settings.
 - Declined external navigation while an incompatible TermPDF interaction is active instead of clearing search, command, follow, visual, or presentation state.
-- Fixed cross-page local-link destinations to use the destination page's rotation and page box.
-- Skipped the Kitty graphics probe in text-only mode and tightened probe reply detection so terminal responses cannot become stray keyboard input.
+- Fixed cross-page local-link destinations to use the destination page's rotation and page box, including optional X/Y coordinates on 90/270-degree pages.
+- Kept exact external coordinates for figures and whitespace unless a text glyph is within the optional snap radius, and bounded malformed control lines per event-loop pass.
+- Skipped the Kitty graphics probe in explicit text-only or force-Kitty mode and tightened probe reply detection so terminal responses cannot become stray keyboard input.
+- Invalidate cached Kitty images once on resize so Zellij pane/terminal resizes re-upload visible pages instead of referencing image data the terminal has dropped.
 
 ### 0.5.1
 
